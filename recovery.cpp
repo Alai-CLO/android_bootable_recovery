@@ -489,6 +489,204 @@ static bool AskToReboot(Device* device, Device::BuiltinAction chosen_action) {
   return (chosen_item == 1);
 }
 
+static std::string ResolveAlaiVersion() {
+  for (const char* prop : { "ro.alai.display.version", "ro.alai.build.version",
+                            "ro.lunaris.display.version" }) {
+    std::string val = android::base::GetProperty(prop, "");
+    if (!val.empty()) return val;
+  }
+  return "unknown";
+}
+
+static std::string ResolveActiveSlot() {
+  if (!android::base::GetBoolProperty("ro.build.ab_update", false)) {
+    return "";
+  }
+  std::string slot = android::base::GetProperty("ro.boot.slot_suffix", "");
+  if (android::base::StartsWith(slot, "_")) slot.erase(0, 1);
+  return slot;
+}
+
+static std::string UpperAscii(std::string s) {
+  for (char& c : s) {
+    if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+  }
+  return s;
+}
+
+static AlaiScreenMeta BuildMainMenuMeta(const std::vector<std::string>& warning_headers) {
+  AlaiScreenMeta meta;
+  meta.eyebrow = "ALAI CLO  /  ANDROID 17";
+  meta.headline = "Recovery";
+  meta.show_mark = true;
+  if (!warning_headers.empty()) {
+    meta.eyebrow = "PREVIOUS INSTALL FAILED";
+    meta.subcopy = warning_headers[0];
+    meta.status_dot = 4;
+    meta.danger_rule = true;
+  }
+  std::string device_name = android::base::GetProperty("ro.product.device", "unknown");
+  std::string hw = android::base::GetProperty("ro.boot.hardware", "");
+  if (!hw.empty() && hw != device_name) {
+    device_name += "  (" + hw + ")";
+  }
+  std::string slot = ResolveActiveSlot();
+  meta.ledger = {
+    { "VERSION", ResolveAlaiVersion() },
+    { "DEVICE", device_name },
+    { "STATE", slot.empty() ? "booted  /  recovery" : ("booted  /  slot " + slot + " active") },
+  };
+  meta.row_meta = {
+    { "01", "", false },
+    { "02", "+", false },
+    { "03", "+", false },
+    { "04", "+", false },
+    { "05", "+", false },
+    { "06", "", false },
+  };
+  return meta;
+}
+
+static Device::BuiltinAction ShowGroupedMenu(Device* device,
+                                             const std::vector<std::string>& headers,
+                                             bool& interrupted_out, bool& timed_out_out) {
+  interrupted_out = false;
+  timed_out_out = false;
+  RecoveryUI* ui = device->GetUI();
+  auto key_handler =
+      std::bind(&Device::HandleMenuKey, device, std::placeholders::_1, std::placeholders::_2);
+  auto check_exit = [&](size_t chosen) -> bool {
+    if (chosen == static_cast<size_t>(RecoveryUI::KeyError::INTERRUPTED)) {
+      interrupted_out = true;
+      return true;
+    }
+    if (chosen == static_cast<size_t>(RecoveryUI::KeyError::TIMED_OUT)) {
+      timed_out_out = true;
+      return true;
+    }
+    return false;
+  };
+
+  size_t main_sel = 0;
+  for (;;) {
+    std::vector<std::string> main_items = {
+      "Reboot system",
+      "Apply update",
+      "Factory reset",
+      "Advanced",
+      "Reboot options",
+      "Power off",
+    };
+    ui->SetAlaiScreenMeta(BuildMainMenuMeta(headers));
+    size_t chosen = ui->ShowMenu(headers, main_items, main_sel, true, key_handler);
+    if (check_exit(chosen)) return Device::NO_ACTION;
+    if (chosen == static_cast<size_t>(RecoveryUI::KeyError::BACK)) continue;
+    main_sel = chosen;
+
+    if (chosen == 0) return Device::REBOOT;
+    if (chosen == 5) return Device::SHUTDOWN;
+
+    struct SubEntry {
+      std::string label;
+      std::string trailing;
+      bool danger;
+      int code;  // >= 0 BuiltinAction, -1 Back, -2 ToggleTheme
+    };
+    std::vector<SubEntry> entries;
+    AlaiScreenMeta sub_meta;
+    sub_meta.back_label = "<-  BACK TO MENU";
+    sub_meta.show_mark = false;
+    std::string slot = ResolveActiveSlot();
+
+    if (chosen == 1) {
+      sub_meta.headline = "Apply update";
+      sub_meta.subcopy = "Install a signed or local OTA package.";
+      entries.push_back({ "ADB sideload", "USB", false, Device::APPLY_ADB_SIDELOAD });
+      if (device->HasMenuItemForAction(Device::APPLY_SDCARD)) {
+        entries.push_back({ "SD card", "STORAGE", false, Device::APPLY_SDCARD });
+      }
+      entries.push_back({ "Back", "", false, -1 });
+    } else if (chosen == 2) {
+      sub_meta.headline = "Factory reset";
+      sub_meta.subcopy = "Clear user storage or cached partitions.";
+      entries.push_back({ "Format data", "ERASE", true, Device::WIPE_DATA });
+      if (device->HasMenuItemForAction(Device::WIPE_CACHE)) {
+        entries.push_back({ "Wipe cache", "CACHE", false, Device::WIPE_CACHE });
+      }
+      entries.push_back({ "Back", "", false, -1 });
+    } else if (chosen == 3) {
+      sub_meta.headline = "Advanced";
+      sub_meta.subcopy = "Diagnostics, logs, mounts and display mode.";
+      entries.push_back({ "Mount / unmount system", "SYSTEM", false, Device::MOUNT_SYSTEM });
+      entries.push_back({ "View recovery logs", "LOGS", false, Device::VIEW_RECOVERY_LOGS });
+      if (device->HasMenuItemForAction(Device::RUN_GRAPHICS_TEST)) {
+        entries.push_back({ "Run graphics test", "TEST", false, Device::RUN_GRAPHICS_TEST });
+      }
+      if (device->HasMenuItemForAction(Device::RUN_LOCALE_TEST)) {
+        entries.push_back({ "Run locale test", "TEST", false, Device::RUN_LOCALE_TEST });
+      }
+      if (device->HasMenuItemForAction(Device::ENTER_RESCUE)) {
+        entries.push_back({ "Enter rescue", "RESCUE", false, Device::ENTER_RESCUE });
+      }
+      entries.push_back({
+          ui->IsAlaiPaperTheme() ? "Theme: Paper" : "Theme: OLED",
+          "TOGGLE",
+          false,
+          -2,
+      });
+      entries.push_back({ "Back", "", false, -1 });
+    } else if (chosen == 4) {
+      sub_meta.headline = "Reboot";
+      sub_meta.subcopy = slot.empty() ? "Select boot target."
+                                      : ("Select boot target on slot " + slot + ".");
+      entries.push_back({ "System", slot.empty() ? "OS" : ("ACTIVE " + UpperAscii(slot)), false,
+                          Device::REBOOT });
+      entries.push_back({ "Bootloader", "FASTBOOT", false, Device::REBOOT_BOOTLOADER });
+      if (device->HasMenuItemForAction(Device::ENTER_FASTBOOT)) {
+        entries.push_back({ "Fastbootd", "USERSPACE", false, Device::ENTER_FASTBOOT });
+      }
+      entries.push_back({ "Recovery", "RELOAD", false, Device::REBOOT_RECOVERY });
+      entries.push_back({ "Back", "", false, -1 });
+      sub_meta.note_lines = {
+        "Dynamic partitions (system, vendor, product,",
+        "odm) must be flashed from Fastbootd.",
+      };
+    }
+
+    size_t sub_sel = 0;
+    for (;;) {
+      std::vector<std::string> sub_labels;
+      sub_meta.row_meta.clear();
+      for (size_t i = 0; i < entries.size(); ++i) {
+        if (entries[i].code == -2) {
+          entries[i].label = ui->IsAlaiPaperTheme() ? "Theme: Paper" : "Theme: OLED";
+        }
+        sub_labels.push_back(entries[i].label);
+        sub_meta.row_meta.push_back({
+            android::base::StringPrintf("%02zu", i + 1),
+            entries[i].trailing,
+            entries[i].danger,
+        });
+      }
+      sub_meta.footer_right = "BACK";
+      ui->SetAlaiScreenMeta(sub_meta);
+      size_t sub_chosen = ui->ShowMenu({}, sub_labels, sub_sel, true, key_handler);
+      if (check_exit(sub_chosen)) return Device::NO_ACTION;
+      if (sub_chosen == static_cast<size_t>(RecoveryUI::KeyError::BACK)) break;
+      if (sub_chosen >= entries.size()) break;
+      int code = entries[sub_chosen].code;
+      if (code == -1) break;
+      if (code == -2) {
+        ui->ToggleAlaiTheme();
+        sub_sel = sub_chosen;
+        continue;
+      }
+      ui->ClearAlaiScreenMeta();
+      return static_cast<Device::BuiltinAction>(code);
+    }
+  }
+}
+
 // Shows the recovery UI and waits for user input. Returns one of the device builtin actions, such
 // as REBOOT, SHUTDOWN, or REBOOT_BOOTLOADER. Returning NO_ACTION means to take the default, which
 // is to reboot or shutdown depending on if the --shutdown_after flag was passed to recovery.
@@ -525,19 +723,35 @@ static Device::BuiltinAction PromptAndWait(Device* device, InstallResult status)
                   "  Your device may fail to boot if you reboot or power off now." };
     }
 
-    size_t chosen_item = ui->ShowMenu(
-        headers, device->GetMenuItems(), 0, false,
-        std::bind(&Device::HandleMenuKey, device, std::placeholders::_1, std::placeholders::_2));
-    // Handle Interrupt key
-    if (chosen_item == static_cast<size_t>(RecoveryUI::KeyError::INTERRUPTED)) {
-      return Device::KEY_INTERRUPTED;
+    Device::BuiltinAction chosen_action = Device::NO_ACTION;
+    if (!ui->IsWearable()) {
+      bool interrupted = false;
+      bool timed_out = false;
+      chosen_action = ShowGroupedMenu(device, headers, interrupted, timed_out);
+      if (interrupted) {
+        return Device::KEY_INTERRUPTED;
+      }
+      if (timed_out) {
+        chosen_action = Device::REBOOT;
+      }
+      ui->ClearAlaiScreenMeta();
+    } else {
+      size_t chosen_item = ui->ShowMenu(
+          headers, device->GetMenuItems(), 0, false,
+          std::bind(&Device::HandleMenuKey, device, std::placeholders::_1, std::placeholders::_2));
+      // Handle Interrupt key
+      if (chosen_item == static_cast<size_t>(RecoveryUI::KeyError::INTERRUPTED)) {
+        return Device::KEY_INTERRUPTED;
+      }
+      if (chosen_item == static_cast<size_t>(RecoveryUI::KeyError::BACK)) {
+        continue;
+      }
+      // Device-specific code may take some action here. It may return one of the core actions
+      // handled in the switch statement below.
+      chosen_action = (chosen_item == static_cast<size_t>(RecoveryUI::KeyError::TIMED_OUT))
+                          ? Device::REBOOT
+                          : device->InvokeMenuItem(chosen_item);
     }
-    // Device-specific code may take some action here. It may return one of the core actions
-    // handled in the switch statement below.
-    Device::BuiltinAction chosen_action =
-        (chosen_item == static_cast<size_t>(RecoveryUI::KeyError::TIMED_OUT))
-            ? Device::REBOOT
-            : device->InvokeMenuItem(chosen_item);
 
     switch (chosen_action) {
       case Device::REBOOT_FROM_FASTBOOT:    // Can not happen
@@ -608,14 +822,18 @@ static Device::BuiltinAction PromptAndWait(Device* device, InstallResult status)
         Device::BuiltinAction reboot_action{};
         if (chosen_action == Device::ENTER_RESCUE) {
           // Switch to graphics screen.
+          ui->SetInstallPackageLabel("Rescue session");
           ui->ShowText(false);
           status = ApplyFromAdb(device, true /* rescue_mode */, &reboot_action);
         } else if (chosen_action == Device::APPLY_ADB_SIDELOAD) {
+          ui->SetInstallPackageLabel("ADB sideload package");
           status = ApplyFromAdb(device, false /* rescue_mode */, &reboot_action);
         } else {
           adb = false;
+          ui->SetInstallPackageLabel("SD card package");
           status = ApplyFromSdcard(device);
         }
+        ui->SetInstallPackageLabel("");
 
         ui->Print("\nInstall from %s completed with status %d.\n", adb ? "ADB" : "SD card", status);
         if (status == INSTALL_REBOOT) {
@@ -878,15 +1096,14 @@ Device::BuiltinAction start_recovery(Device* device, const std::vector<std::stri
   }
 
   std::vector<std::string> title_lines = {
-    "Version " + android::base::GetProperty("ro.lunaris.display.version", "(unknown)"),
+    "Version " + ResolveAlaiVersion(),
   };
   title_lines.push_back("Product name - " + android::base::GetProperty("ro.product.device", ""));
-  if (android::base::GetBoolProperty("ro.build.ab_update", false)) {
-    std::string slot = android::base::GetProperty("ro.boot.slot_suffix", "");
-    if (android::base::StartsWith(slot, "_")) slot.erase(0, 1);
+  std::string slot = ResolveActiveSlot();
+  if (!slot.empty()) {
     title_lines.push_back("Active slot: " + slot);
   }
-  title_lines.insert(std::begin(title_lines), "Lunaris CLO Recovery");
+  title_lines.insert(std::begin(title_lines), "Alai CLO Recovery");
   ui->SetTitle(title_lines);
 
   ui->ResetKeyInterruptStatus();

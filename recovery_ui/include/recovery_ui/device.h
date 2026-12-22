@@ -127,6 +127,9 @@ class Device {
   // runtime info, such as the availability of /cache or /sdcard.
   virtual void RemoveMenuItemForAction(Device::BuiltinAction action);
 
+  // Returns true if the menu item for the given action is currently present.
+  virtual bool HasMenuItemForAction(Device::BuiltinAction action) const;
+
   // Called before and after we do a wipe data/factory reset operation, either via a reboot from the
   // main system with the --wipe_data flag, or when the user boots into recovery image manually and
   // selects the option from the menu, to perform whatever device-specific wiping actions as needed.

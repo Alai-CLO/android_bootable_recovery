@@ -377,3 +377,26 @@ void ev_iterate_touch_inputs(const std::function<void(int)>& key_detected) {
     }
   }
 }
+
+int ev_get_abs_range(int code, int* min_val, int* max_val) {
+  if (!min_val || !max_val) return -1;
+  for (size_t i = 0; i < g_ev_dev_count; ++i) {
+    unsigned long ev_bits[BITS_TO_LONGS(EV_MAX)] = {};  // NOLINT
+    if (ioctl(ev_fdinfo[i].fd, EVIOCGBIT(0, sizeof(ev_bits)), ev_bits) == -1) {
+      continue;
+    }
+    if (!test_bit(EV_ABS, ev_bits)) {
+      continue;
+    }
+    struct input_absinfo abs_info = {};
+    if (ioctl(ev_fdinfo[i].fd, EVIOCGABS(code), &abs_info) == -1) {
+      continue;
+    }
+    if (abs_info.maximum > abs_info.minimum) {
+      *min_val = abs_info.minimum;
+      *max_val = abs_info.maximum;
+      return 0;
+    }
+  }
+  return -1;
+}

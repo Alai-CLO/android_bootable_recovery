@@ -37,7 +37,7 @@ static const std::vector<std::pair<std::string, Device::BuiltinAction>> kFastboo
 };
 
 void FillDefaultFastbootLines(std::vector<std::string>& title_lines) {
-  title_lines.push_back("Lunaris CLO Fastboot");
+  title_lines.push_back("Alai CLO Fastboot");
   title_lines.push_back("Product name - " + android::base::GetProperty("ro.product.device", ""));
   title_lines.push_back("Bootloader version - " + android::base::GetProperty("ro.bootloader", ""));
   title_lines.push_back("Baseband version - " +
@@ -72,6 +72,33 @@ Device::BuiltinAction StartFastboot(Device* device, const std::vector<std::strin
   } else {
     ui->SetEnableFastbootdLogo(true);
     FillDefaultFastbootLines(title_lines);
+    AlaiScreenMeta meta;
+    meta.eyebrow = "USERSPACE FLASHING";
+    meta.headline = "Fastbootd";
+    meta.status_dot = 3;
+    meta.show_mark = true;
+    std::string slot = android::base::GetProperty("ro.boot.slot_suffix", "");
+    if (!slot.empty() && slot[0] == '_') slot.erase(0, 1);
+    std::string hw = android::base::GetProperty("ro.revision", "");
+    if (!slot.empty()) {
+      hw = hw.empty() ? ("slot " + slot) : (hw + "  /  slot " + slot);
+    }
+    meta.ledger = {
+      { "PRODUCT", android::base::GetProperty("ro.product.device", "unknown") },
+      { "BOOTLOADER", android::base::GetProperty("ro.bootloader", "unknown") },
+      { "BASEBAND", android::base::GetProperty("ro.build.expect.baseband", "unknown") },
+      { "SERIAL", android::base::GetProperty("ro.serialno", "unknown") },
+      { "SECURE BOOT", (android::base::GetProperty("ro.secure", "") == "1") ? "yes" : "no" },
+      { "HW REV", hw.empty() ? "unknown" : hw },
+    };
+    meta.row_meta = {
+      { "01", "", false },
+      { "02", "", false },
+      { "03", "", false },
+      { "04", "", false },
+    };
+    meta.footer_right = "FASTBOOTD";
+    ui->SetAlaiScreenMeta(meta);
   }
 
   ui->ResetKeyInterruptStatus();
@@ -98,10 +125,14 @@ Device::BuiltinAction StartFastboot(Device* device, const std::vector<std::strin
       std::bind(&Device::HandleMenuKey, device, std::placeholders::_1, std::placeholders::_2));
 
   if (chosen_item == static_cast<size_t>(RecoveryUI::KeyError::INTERRUPTED)) {
+    ui->ClearAlaiScreenMeta();
     return Device::KEY_INTERRUPTED;
   }
-  if (chosen_item == static_cast<size_t>(RecoveryUI::KeyError::TIMED_OUT)) {
+  if (chosen_item == static_cast<size_t>(RecoveryUI::KeyError::TIMED_OUT) ||
+      chosen_item == static_cast<size_t>(RecoveryUI::KeyError::BACK)) {
+    ui->ClearAlaiScreenMeta();
     return Device::BuiltinAction::NO_ACTION;
   }
+  ui->ClearAlaiScreenMeta();
   return kFastbootMenuActions[chosen_item].second;
 }

@@ -82,6 +82,9 @@ class DrawInterface {
 class Menu {
  public:
   virtual ~Menu() = default;
+  virtual bool IsTextMenu() const {
+    return false;
+  }
   // Returns the current menu selection.
   size_t selection() const;
   // Sets the current selection to |sel|. Handle the overflow cases depending on if the menu is
@@ -112,6 +115,9 @@ class TextMenu : public Menu {
   int Select(int sel) override;
   int DrawHeader(int x, int y) const override;
   int DrawItems(int x, int y, int screen_width, bool long_press) const override;
+  bool IsTextMenu() const override {
+    return true;
+  }
 
   bool scrollable() const {
     return scrollable_;
@@ -248,6 +254,13 @@ class ScreenRecoveryUI : public RecoveryUI, public DrawInterface {
 
   // For Lid switch handle
   int SetSwCallback(int code, int value) override;
+
+  // Swiss Utility v2 hooks.
+  void SetAlaiScreenMeta(const AlaiScreenMeta& meta) override;
+  void ClearAlaiScreenMeta() override;
+  void ToggleAlaiTheme() override;
+  bool IsAlaiPaperTheme() const override;
+  void SetInstallPackageLabel(const std::string& label) override;
 
  protected:
   static constexpr int kMenuIndent = 4;
@@ -417,6 +430,66 @@ class ScreenRecoveryUI : public RecoveryUI, public DrawInterface {
   // Display the background texts for "erasing", "error", "no_command" and "installing" for the
   // selected locale.
   void SelectAndShowBackgroundText(const std::vector<std::string>& locales_entries, size_t sel);
+
+  // Swiss Utility v2 rendering helpers and state.
+  enum class AlaiTheme { OLED, PAPER };
+  struct AlaiPalette {
+    uint8_t bg[3];
+    uint8_t ink[3];
+    uint8_t ink_sec[3];
+    uint8_t ink_ter[3];
+    uint8_t rule[3];
+    uint8_t rule_strong[3];
+    uint8_t sel_bg[3];
+    uint8_t sel_fg[3];
+    uint8_t sel_meta[3];
+    uint8_t ok[3];
+    uint8_t amber[3];
+    uint8_t danger[3];
+    uint8_t danger_fill[3];
+    uint8_t danger_fg[3];
+    uint8_t danger_meta[3];
+    uint8_t track[3];
+  };
+  struct HitRect {
+    int x1{ 0 };
+    int y1{ 0 };
+    int x2{ 0 };
+    int y2{ 0 };
+    bool contains(int x, int y) const {
+      return x >= x1 && x < x2 && y >= y1 && y < y2;
+    }
+  };
+
+  void LoadAlaiAssets();
+  bool HasAlaiFonts() const;
+  const AlaiPalette& Palette() const;
+  void SetRgb(const uint8_t rgb[3], uint8_t alpha = 255) const;
+  void DrawAlaiTopBar(int x, int y, int w, int& out_rule_y) const;
+  void DrawAlaiEyebrow(int x, int y, float scale, const std::string& text, int status_dot,
+                       bool show_mark) const;
+  int DrawAlaiLedger(int x, int y, int w, float scale,
+                     const std::vector<std::pair<std::string, std::string>>& rows) const;
+  void DrawAlaiFooter(int x, int w, int h, float scale, const std::string& left,
+                      const std::string& right) const;
+  void DrawAlaiProgressScreenLocked();
+  void DrawAlaiMenuScreenLocked(const std::vector<std::string>& help_message);
+  int HandleMenuTapLocked(int x, int y, int selected, bool& activate_out, bool& back_out) const;
+
+  AlaiTheme theme_{ AlaiTheme::OLED };
+  bool alai_assets_loaded_{ false };
+  std::unique_ptr<GRSurface> alai_mark_;
+  std::unique_ptr<GRSurface> alai_font_display_tex_;
+  std::unique_ptr<GRSurface> alai_font_label_tex_;
+  std::unique_ptr<GRSurface> alai_font_label_b_tex_;
+  std::unique_ptr<GRSurface> alai_font_mono_tex_;
+  std::unique_ptr<GRSurface> alai_font_pct_tex_;
+
+  AlaiScreenMeta screen_meta_;
+  std::string install_package_label_;
+  HitRect back_hit_rect_;
+  std::vector<std::pair<size_t, HitRect>> menu_hit_rects_;
+  double indeterminate_phase_{ 0.0 };
 
 };
 

@@ -135,6 +135,10 @@ bool gr_has_multiple_connectors();
 void gr_clear();
 void gr_color(unsigned char r, unsigned char g, unsigned char b, unsigned char a);
 void gr_fill(int x1, int y1, int x2, int y2);
+void gr_rounded_fill(int x1, int y1, int x2, int y2, int radius);
+void gr_circle(int cx, int cy, int radius);
+void gr_blit_alpha_scaled(const GRSurface* source, int sx, int sy, int sw, int sh, int dx, int dy,
+                          int dw, int dh);
 
 void gr_texticon(int x, int y, const GRSurface* icon);
 
@@ -174,6 +178,7 @@ void ev_exit();
 int ev_add_fd(android::base::unique_fd&& fd, ev_callback cb);
 void ev_iterate_available_keys(const std::function<void(int)>& key_detected);
 void ev_iterate_touch_inputs(const std::function<void(int)>& key_detected);
+int ev_get_abs_range(int code, int* min_val, int* max_val);
 int ev_sync_key_state(const ev_set_key_callback& set_key_cb);
 int ev_sync_sw_state(const ev_set_sw_callback& set_sw_cb);
 

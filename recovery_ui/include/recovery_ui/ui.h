@@ -26,9 +26,31 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 class Device;
+
+struct AlaiRowMeta {
+  std::string index;
+  std::string trailing;
+  bool danger{ false };
+};
+
+struct AlaiScreenMeta {
+  std::string eyebrow;
+  std::string headline;
+  std::string subcopy;
+  std::string back_label;
+  std::vector<std::pair<std::string, std::string>> ledger;
+  std::vector<std::string> note_lines;
+  std::string footer_left;
+  std::string footer_right;
+  int status_dot{ 0 };  // 0 none, 1 ink, 2 ok, 3 amber, 4 danger
+  bool show_mark{ true };
+  bool danger_rule{ false };
+  std::vector<AlaiRowMeta> row_meta;
+};
 
 static constexpr const char* DEFAULT_LOCALE = "en-US";
 
@@ -104,6 +126,8 @@ class RecoveryUI {
   enum class KeyError : int {
     TIMED_OUT = -1,
     INTERRUPTED = -2,
+    BACK = -3,
+    TOUCH_TAP = -100,
   };
 
   RecoveryUI();
@@ -255,6 +279,22 @@ class RecoveryUI {
 
   virtual bool IsUsbConnected();
 
+  // Direct tap-to-focus / tap-to-confirm helpers (opt-in while a menu is active).
+  void SetDirectTapEnabled(bool enabled);
+  bool ConsumePendingTap(int* x, int* y);
+  bool IsDirectTapSupported() const {
+    return direct_touch_allowed_ && has_abs_range_;
+  }
+
+  // Optional Swiss Utility metadata / theme hooks (no-op on legacy UI subclasses).
+  virtual void SetAlaiScreenMeta(const AlaiScreenMeta& /*meta*/) {}
+  virtual void ClearAlaiScreenMeta() {}
+  virtual void ToggleAlaiTheme() {}
+  virtual bool IsAlaiPaperTheme() const {
+    return false;
+  }
+  virtual void SetInstallPackageLabel(const std::string& /*label*/) {}
+
  protected:
   void EnqueueKey(int key_code);
 
@@ -268,6 +308,7 @@ class RecoveryUI {
 
   // Whether we should listen for touch inputs (default: true).
   bool touch_screen_allowed_;
+  bool direct_touch_allowed_;
 
   bool fastbootd_logo_enabled_;
 
@@ -325,6 +366,12 @@ class RecoveryUI {
   bool touch_finger_down_;
   bool touch_swiping_;
   bool is_bootreason_recovery_ui_;
+  bool has_abs_range_;
+  int abs_min_x_, abs_max_x_;
+  int abs_min_y_, abs_max_y_;
+  bool direct_tap_active_;
+  bool has_pending_tap_;
+  int pending_tap_x_, pending_tap_y_;
 
   std::thread input_thread_;
   std::atomic<bool> input_thread_stopped_{ false };

@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <memory>
 #include <string>
 #include <thread>
@@ -38,15 +39,130 @@
 #include <vector>
 
 #include <android-base/chrono_utils.h>
+#include <android-base/file.h>
 #include <android-base/logging.h>
+#include <android-base/parseint.h>
 #include <android-base/properties.h>
 #include <android-base/stringprintf.h>
 #include <android-base/strings.h>
 
 #include "minui/minui.h"
 #include "otautil/paths.h"
+#include "recovery_ui/alai_fonts.h"
 #include "recovery_ui/device.h"
 #include "recovery_ui/ui.h"
+
+namespace {
+
+static const AlaiGlyph* FindAlaiGlyph(const AlaiFontMetrics& fm, const GRSurface* tex, char ch,
+                                      bool is_pct_font) {
+  if (!tex) return nullptr;
+  int idx = -1;
+  if (is_pct_font) {
+    if (ch >= '0' && ch <= '9') {
+      idx = ch - '0';
+    } else if (ch == '%') {
+      idx = 10;
+    }
+  } else {
+    unsigned char uc = static_cast<unsigned char>(ch);
+    if (uc < fm.first_char || uc >= fm.first_char + fm.char_count) {
+      uc = '?';
+    }
+    idx = static_cast<int>(uc - fm.first_char);
+  }
+  if (idx < 0 || idx >= fm.char_count) return nullptr;
+  return &fm.glyphs[idx];
+}
+
+static int MeasureAlaiText(const AlaiFontMetrics& fm, const GRSurface* tex, const std::string& text,
+                           float scale, float tracking = 0.0f, bool is_pct_font = false) {
+  if (!tex || text.empty()) return 0;
+  float w = 0.0f;
+  for (size_t i = 0; i < text.size(); ++i) {
+    const AlaiGlyph* g = FindAlaiGlyph(fm, tex, text[i], is_pct_font);
+    if (!g) continue;
+    w += static_cast<float>(g->adv) * scale;
+    if (i + 1 < text.size()) w += tracking;
+  }
+  return static_cast<int>(std::lround(w));
+}
+
+static std::string FitAlaiText(const AlaiFontMetrics& fm, const GRSurface* tex,
+                               const std::string& text, float scale, int max_w,
+                               float tracking = 0.0f, bool is_pct_font = false) {
+  if (max_w <= 0 || MeasureAlaiText(fm, tex, text, scale, tracking, is_pct_font) <= max_w) {
+    return text;
+  }
+  const std::string ell = "...";
+  std::string out = text;
+  while (out.size() > 1) {
+    out.pop_back();
+    if (MeasureAlaiText(fm, tex, out + ell, scale, tracking, is_pct_font) <= max_w) {
+      return out + ell;
+    }
+  }
+  return out;
+}
+
+static int DrawAlaiText(const AlaiFontMetrics& fm, const GRSurface* tex, int x, int y,
+                        const std::string& text, float scale, float tracking = 0.0f,
+                        bool is_pct_font = false) {
+  if (!tex || text.empty()) return 0;
+  float pen_x = static_cast<float>(x);
+  for (size_t i = 0; i < text.size(); ++i) {
+    const AlaiGlyph* g = FindAlaiGlyph(fm, tex, text[i], is_pct_font);
+    if (!g) continue;
+    if (g->w > 0 && g->h > 0) {
+      int dx = static_cast<int>(std::lround(pen_x + static_cast<float>(g->xoff) * scale));
+      int dy = static_cast<int>(std::lround(static_cast<float>(y) + static_cast<float>(g->yoff) * scale));
+      int dw = std::max(1, static_cast<int>(std::lround(static_cast<float>(g->w) * scale)));
+      int dh = std::max(1, static_cast<int>(std::lround(static_cast<float>(g->h) * scale)));
+      gr_blit_alpha_scaled(tex, g->x, g->y, g->w, g->h, dx, dy, dw, dh);
+    }
+    pen_x += static_cast<float>(g->adv) * scale;
+    if (i + 1 < text.size()) pen_x += tracking;
+  }
+  return static_cast<int>(std::lround(pen_x)) - x;
+}
+
+static std::string ReadBatteryText(bool& charging, int& pct_out) {
+  charging = false;
+  pct_out = -1;
+  std::string cap_raw;
+  if (!android::base::ReadFileToString("/sys/class/power_supply/battery/capacity", &cap_raw)) {
+    return "";
+  }
+  int cap = -1;
+  if (!android::base::ParseInt(android::base::Trim(cap_raw), &cap, 0, 100)) {
+    return "";
+  }
+  pct_out = cap;
+  std::string status_raw;
+  if (android::base::ReadFileToString("/sys/class/power_supply/battery/status", &status_raw)) {
+    std::string st = android::base::Trim(status_raw);
+    charging = (st == "Charging" || st == "Full");
+  }
+  return std::to_string(cap) + "%";
+}
+
+static std::string ReadClockText() {
+  time_t now_t = time(nullptr);
+  struct tm tm_buf;
+  if (now_t <= 0 || localtime_r(&now_t, &tm_buf) == nullptr || tm_buf.tm_year < 100) {
+    return "--:--";
+  }
+  return android::base::StringPrintf("%02d:%02d", tm_buf.tm_hour, tm_buf.tm_min);
+}
+
+static std::string ToUpperAscii(std::string s) {
+  for (char& c : s) {
+    if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+  }
+  return s;
+}
+
+}  // namespace
 
 enum DirectRenderManager {
     DRM_INNER,
@@ -176,30 +292,57 @@ int TextMenu::DrawHeader(int x, int y) const {
 int TextMenu::DrawItems(int x, int y, int screen_width, bool long_press) const {
   int offset = 0;
 
-  draw_funcs_.SetColor(UIElement::MENU);
   // Do not draw the horizontal rule for wear devices.
   if (!scrollable()) {
     offset += draw_funcs_.DrawHorizontalRule(y + offset) + 4;
+    draw_funcs_.SetColor(UIElement::MENU);
+    for (size_t i = MenuStart(); i < MenuEnd(); ++i) {
+      bool bold = false;
+      if (i == selection()) {
+        draw_funcs_.SetColor(long_press ? UIElement::MENU_SEL_BG_ACTIVE : UIElement::MENU_SEL_BG);
+        int bar_height = char_height_ + 4;
+        draw_funcs_.DrawHighlightBar(0, y + offset - 2, screen_width, bar_height);
+        draw_funcs_.SetColor(UIElement::MENU_SEL_FG);
+        bold = true;
+      }
+      offset += draw_funcs_.DrawTextLine(x, y + offset, TextItem(i), bold);
+      draw_funcs_.SetColor(UIElement::MENU);
+    }
+    offset += draw_funcs_.DrawHorizontalRule(y + offset);
+    return offset;
   }
+
+  const int char_w = gr_sys_font() ? gr_sys_font()->char_width : std::max(8, char_height_ / 2);
+  const int row_pad_y = std::max(8, char_height_ / 2);
+  const int row_height = char_height_ + row_pad_y * 2;
+  const int row_gap = std::max(4, char_height_ / 6);
+  const int bar_x = std::max(16, x - std::max(16, char_w * 2));
+  const int bar_width = std::max(char_w, screen_width - bar_x * 2);
+
+  offset += row_gap * 2;
   for (size_t i = MenuStart(); i < MenuEnd(); ++i) {
     bool bold = false;
     if (i == selection()) {
-      // Draw the highlight bar.
+      // Elevated pill highlight bar with left accent stripe.
       draw_funcs_.SetColor(long_press ? UIElement::MENU_SEL_BG_ACTIVE : UIElement::MENU_SEL_BG);
+      draw_funcs_.DrawHighlightBar(bar_x, y + offset, bar_width, row_height);
 
-      int bar_height = char_height_ + 4;
-      draw_funcs_.DrawHighlightBar(0, y + offset - 2, screen_width, bar_height);
+      draw_funcs_.SetColor(UIElement::INFO);
+      draw_funcs_.DrawHighlightBar(bar_x, y + offset, std::max(4, char_w / 2), row_height);
 
-      // Bold white text for the selected item.
       draw_funcs_.SetColor(UIElement::MENU_SEL_FG);
       bold = true;
+    } else {
+      // Keep unselected card subtle in fallback renderer.
+      draw_funcs_.SetColor(UIElement::TEXT_FILL);
+      draw_funcs_.DrawHighlightBar(bar_x, y + offset, bar_width, row_height);
+      draw_funcs_.SetColor(UIElement::MENU);
     }
-    offset += draw_funcs_.DrawTextLine(x, y + offset, TextItem(i), bold);
-
-    draw_funcs_.SetColor(UIElement::MENU);
+    draw_funcs_.DrawTextLine(x, y + offset + row_pad_y, TextItem(i), bold);
+    offset += row_height + row_gap;
   }
-  offset += draw_funcs_.DrawHorizontalRule(y + offset);
 
+  offset += row_gap * 2;
   return offset;
 }
 
@@ -502,33 +645,132 @@ void ScreenRecoveryUI::draw_foreground_locked() {
 }
 
 void ScreenRecoveryUI::SetColor(UIElement e) const {
+  const AlaiPalette& p = Palette();
   switch (e) {
     case UIElement::INFO:
-      gr_color(249, 194, 0, 255);
+      SetRgb(p.ink);
       break;
     case UIElement::HEADER:
-      gr_color(247, 0, 6, 255);
+      SetRgb(p.danger);
       break;
     case UIElement::MENU:
+      SetRgb(p.ink);
+      break;
     case UIElement::MENU_SEL_BG:
-      gr_color(0, 106, 157, 255);
+      SetRgb(p.sel_bg);
       break;
     case UIElement::MENU_SEL_BG_ACTIVE:
-      gr_color(0, 156, 100, 255);
+      SetRgb(p.amber);
       break;
     case UIElement::MENU_SEL_FG:
-      gr_color(255, 255, 255, 255);
+      SetRgb(p.sel_fg);
       break;
     case UIElement::LOG:
-      gr_color(196, 196, 196, 255);
+      SetRgb(p.ink_sec);
       break;
     case UIElement::TEXT_FILL:
-      gr_color(0, 0, 0, 160);
+      SetRgb(p.bg, 220);
       break;
     default:
-      gr_color(255, 255, 255, 255);
+      SetRgb(p.ink);
       break;
   }
+}
+
+const ScreenRecoveryUI::AlaiPalette& ScreenRecoveryUI::Palette() const {
+  static constexpr AlaiPalette kOled = {
+    .bg = { 0, 0, 0 },
+    .ink = { 255, 255, 255 },
+    .ink_sec = { 161, 161, 170 },
+    .ink_ter = { 130, 130, 138 },
+    .rule = { 38, 38, 41 },
+    .rule_strong = { 63, 63, 70 },
+    .sel_bg = { 255, 255, 255 },
+    .sel_fg = { 0, 0, 0 },
+    .sel_meta = { 63, 63, 70 },
+    .ok = { 48, 209, 88 },
+    .amber = { 255, 159, 10 },
+    .danger = { 255, 69, 58 },
+    .danger_fill = { 215, 0, 21 },
+    .danger_fg = { 255, 255, 255 },
+    .danger_meta = { 255, 212, 212 },
+    .track = { 38, 38, 41 },
+  };
+  static constexpr AlaiPalette kPaper = {
+    .bg = { 244, 243, 239 },
+    .ink = { 17, 17, 17 },
+    .ink_sec = { 75, 75, 80 },
+    .ink_ter = { 99, 99, 104 },
+    .rule = { 207, 205, 198 },
+    .rule_strong = { 158, 156, 149 },
+    .sel_bg = { 17, 17, 17 },
+    .sel_fg = { 244, 243, 239 },
+    .sel_meta = { 161, 161, 170 },
+    .ok = { 21, 128, 61 },
+    .amber = { 180, 83, 9 },
+    .danger = { 197, 0, 0 },
+    .danger_fill = { 197, 0, 0 },
+    .danger_fg = { 255, 255, 255 },
+    .danger_meta = { 255, 224, 224 },
+    .track = { 212, 210, 202 },
+  };
+  return (theme_ == AlaiTheme::PAPER) ? kPaper : kOled;
+}
+
+void ScreenRecoveryUI::SetRgb(const uint8_t rgb[3], uint8_t alpha) const {
+  gr_color(rgb[0], rgb[1], rgb[2], alpha);
+}
+
+void ScreenRecoveryUI::LoadAlaiAssets() {
+  if (alai_assets_loaded_) return;
+  alai_assets_loaded_ = true;
+
+  auto load_alpha = [](const char* name) -> std::unique_ptr<GRSurface> {
+    GRSurface* surf = nullptr;
+    if (res_create_alpha_surface(name, &surf) == 0 && surf != nullptr) {
+      return std::unique_ptr<GRSurface>(surf);
+    }
+    return nullptr;
+  };
+  alai_mark_ = load_alpha("alai_mark");
+  alai_font_display_tex_ = load_alpha(k_alai_font_display.res_name);
+  alai_font_label_tex_ = load_alpha(k_alai_font_label.res_name);
+  alai_font_label_b_tex_ = load_alpha(k_alai_font_label_b.res_name);
+  alai_font_mono_tex_ = load_alpha(k_alai_font_mono.res_name);
+  alai_font_pct_tex_ = load_alpha(k_alai_font_pct.res_name);
+}
+
+bool ScreenRecoveryUI::HasAlaiFonts() const {
+  return alai_font_display_tex_ != nullptr && alai_font_label_tex_ != nullptr &&
+         alai_font_label_b_tex_ != nullptr && alai_font_mono_tex_ != nullptr;
+}
+
+void ScreenRecoveryUI::SetAlaiScreenMeta(const AlaiScreenMeta& meta) {
+  std::lock_guard<std::mutex> lg(updateMutex);
+  screen_meta_ = meta;
+}
+
+void ScreenRecoveryUI::ClearAlaiScreenMeta() {
+  std::lock_guard<std::mutex> lg(updateMutex);
+  screen_meta_ = AlaiScreenMeta{};
+}
+
+void ScreenRecoveryUI::ToggleAlaiTheme() {
+  {
+    std::lock_guard<std::mutex> lg(updateMutex);
+    theme_ = (theme_ == AlaiTheme::OLED) ? AlaiTheme::PAPER : AlaiTheme::OLED;
+    pagesIdentical = false;
+  }
+  Redraw();
+}
+
+bool ScreenRecoveryUI::IsAlaiPaperTheme() const {
+  return theme_ == AlaiTheme::PAPER;
+}
+
+void ScreenRecoveryUI::SetInstallPackageLabel(const std::string& label) {
+  std::lock_guard<std::mutex> lg(updateMutex);
+  install_package_label_ = label;
 }
 
 void ScreenRecoveryUI::SelectAndShowBackgroundText(const std::vector<std::string>& locales_entries,
@@ -623,8 +865,10 @@ void ScreenRecoveryUI::DrawSurface(const GRSurface* surface, int sx, int sy, int
 }
 
 int ScreenRecoveryUI::DrawHorizontalRule(int y) const {
-  gr_fill(0, y + 4, ScreenWidth(), y + 6);
-  return 8;
+  const int pad_x = std::max(margin_width_ + kMenuIndent, ScreenWidth() / 18);
+  gr_color(38, 44, 59, 255);
+  gr_fill(pad_x, y + 6, ScreenWidth() - pad_x, y + 8);
+  return 14;
 }
 
 void ScreenRecoveryUI::DrawHighlightBar(int x, int y, int width, int height) const {
@@ -632,7 +876,7 @@ void ScreenRecoveryUI::DrawHighlightBar(int x, int y, int width, int height) con
 }
 
 void ScreenRecoveryUI::DrawFill(int x, int y, int w, int h) const {
-  gr_fill(x, y, w, h);
+  gr_fill(x, y, x + w, y + h);
 }
 
 void ScreenRecoveryUI::DrawTextIcon(int x, int y, const GRSurface* surface) const {
@@ -698,60 +942,727 @@ std::vector<std::string> ScreenRecoveryUI::GetMenuHelpMessage() const {
   return HasThreeButtons() ? REGULAR_HELP : LONG_PRESS_HELP;
 }
 
+void ScreenRecoveryUI::DrawAlaiTopBar(int x, int y, int w, int& out_rule_y) const {
+  const AlaiPalette& p = Palette();
+  const float scale = std::clamp(static_cast<float>(w) / 952.0f, 0.55f, 1.35f);
+  const float mono_s = 1.05f * scale;
+  const int row_h = std::max(20, static_cast<int>(k_alai_font_mono.line_height * mono_s));
+
+  std::string clk = ReadClockText();
+  SetRgb(p.ink);
+  DrawAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), x, y, clk, mono_s);
+
+  std::string slot_part;
+  if (android::base::GetBoolProperty("ro.build.ab_update", false)) {
+    std::string slot = android::base::GetProperty("ro.boot.slot_suffix", "");
+    if (android::base::StartsWith(slot, "_")) slot.erase(0, 1);
+    if (!slot.empty()) {
+      slot_part = "SLOT " + ToUpperAscii(slot);
+    }
+  }
+  bool charging = false;
+  int bat_pct = -1;
+  std::string bat_str = ReadBatteryText(charging, bat_pct);
+  std::string chg_part = charging ? " CHG" : "";
+  std::string sep_part = (!slot_part.empty() && !bat_str.empty()) ? "  /  " : "";
+
+  int total_w = 0;
+  total_w += MeasureAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), slot_part, mono_s);
+  total_w += MeasureAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), sep_part, mono_s);
+  total_w += MeasureAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), bat_str, mono_s);
+  total_w += MeasureAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), chg_part, mono_s);
+
+  int rx = x + w - total_w;
+  if (!slot_part.empty()) {
+    SetRgb(p.ink_ter);
+    rx += DrawAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), rx, y, slot_part, mono_s);
+  }
+  if (!sep_part.empty()) {
+    SetRgb(p.rule_strong);
+    rx += DrawAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), rx, y, sep_part, mono_s);
+  }
+  if (!bat_str.empty()) {
+    SetRgb((!charging && bat_pct >= 0 && bat_pct <= 15) ? p.danger : p.ink);
+    rx += DrawAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), rx, y, bat_str, mono_s);
+  }
+  if (!chg_part.empty()) {
+    SetRgb(p.ok);
+    DrawAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), rx, y, chg_part, mono_s);
+  }
+
+  out_rule_y = y + row_h + std::max(10, static_cast<int>(18.0f * scale));
+  SetRgb(p.rule);
+  gr_fill(x, out_rule_y, x + w, out_rule_y + std::max(1, static_cast<int>(2.0f * scale)));
+}
+
+void ScreenRecoveryUI::DrawAlaiEyebrow(int x, int y, float scale, const std::string& text,
+                                       int status_dot, bool show_mark) const {
+  const AlaiPalette& p = Palette();
+  int cx = x;
+  const float mono_s = 0.96f * scale;
+  const int line_h = std::max(18, static_cast<int>(k_alai_font_mono.line_height * mono_s));
+  if (show_mark && alai_mark_) {
+    int msz = std::max(18, static_cast<int>(34.0f * scale));
+    int my = y + (line_h - msz) / 2;
+    SetRgb(p.ink);
+    gr_blit_alpha_scaled(alai_mark_.get(), 0, 0, alai_mark_->width, alai_mark_->height, cx, my,
+                         msz, msz);
+    cx += msz + std::max(8, static_cast<int>(14.0f * scale));
+  }
+  if (status_dot != 0) {
+    const uint8_t* col = p.ink;
+    if (status_dot == 2) col = p.ok;
+    else if (status_dot == 3) col = p.amber;
+    else if (status_dot == 4) col = p.danger;
+    int r = std::max(3, static_cast<int>(5.0f * scale));
+    SetRgb(col);
+    gr_circle(cx + r, y + line_h / 2, r);
+    cx += r * 2 + std::max(8, static_cast<int>(14.0f * scale));
+  }
+  SetRgb(p.ink_sec);
+  DrawAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), cx, y, text, mono_s, 2.4f * scale);
+}
+
+int ScreenRecoveryUI::DrawAlaiLedger(
+    int x, int y, int w, float scale,
+    const std::vector<std::pair<std::string, std::string>>& rows) const {
+  if (rows.empty()) return y;
+  const AlaiPalette& p = Palette();
+  const float mono_k_s = 0.95f * scale;
+  const float mono_v_s = 1.00f * scale;
+  const int row_step = std::max(24, static_cast<int>(40.0f * scale));
+  const int label_col = std::max(120, std::min(w / 3, static_cast<int>(240.0f * scale)));
+  const int val_max_w = std::max(80, w - label_col);
+
+  int cy = y;
+  for (const auto& kv : rows) {
+    SetRgb(p.ink_ter);
+    DrawAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), x, cy,
+                 FitAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), kv.first, mono_k_s,
+                             label_col - 12),
+                 mono_k_s);
+    SetRgb(p.ink);
+    DrawAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), x + label_col, cy,
+                 FitAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), kv.second, mono_v_s,
+                             val_max_w),
+                 mono_v_s);
+    cy += row_step;
+  }
+  cy += std::max(6, static_cast<int>(10.0f * scale));
+  SetRgb(p.rule);
+  gr_fill(x, cy, x + w, cy + std::max(1, static_cast<int>(2.0f * scale)));
+  return cy;
+}
+
+void ScreenRecoveryUI::DrawAlaiFooter(int x, int w, int h, float scale, const std::string& left,
+                                      const std::string& right) const {
+  const AlaiPalette& p = Palette();
+  const int bottom_pad = std::max(margin_height_ / 2, static_cast<int>(44.0f * scale));
+  const int footer_h = std::max(46, static_cast<int>(74.0f * scale));
+  const int fy = h - bottom_pad - footer_h;
+  const float mono_s = 0.90f * scale;
+  const float track = 1.4f * scale;
+
+  SetRgb(p.rule);
+  gr_fill(x, fy, x + w, fy + std::max(1, static_cast<int>(2.0f * scale)));
+  const int ty = fy + std::max(12, static_cast<int>(24.0f * scale));
+  SetRgb(p.ink_sec);
+  DrawAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), x, ty, left, mono_s, track);
+  if (!right.empty()) {
+    int rw = MeasureAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), right, mono_s, track);
+    SetRgb(p.ink_ter);
+    DrawAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), x + w - rw, ty, right, mono_s, track);
+  }
+}
+
+void ScreenRecoveryUI::DrawAlaiProgressScreenLocked() {
+  const AlaiPalette& p = Palette();
+  const int w = ScreenWidth();
+  const int h = ScreenHeight();
+  const int px = std::max(margin_width_ + 16, static_cast<int>(w * 0.059f));
+  const int cw = std::max(120, w - px * 2);
+  const float scale = std::clamp(std::min(static_cast<float>(w) / 1080.0f,
+                                          static_cast<float>(h) / 2400.0f),
+                                 0.48f, 1.35f);
+
+  SetRgb(p.bg);
+  gr_clear();
+
+  int rule_y = 0;
+  const int top_y = margin_height_ + std::max(12, static_cast<int>(16.0f * scale));
+  DrawAlaiTopBar(px, top_y, cw, rule_y);
+
+  int y = rule_y + std::max(28, static_cast<int>(64.0f * scale));
+
+  std::string eyebrow = "ALAI CLO RECOVERY";
+  std::string heading = "Ready";
+  std::string status_label = "idle";
+  int dot = 1;
+  switch (current_icon_) {
+    case INSTALLING_UPDATE:
+      eyebrow = (max_stage > 0 && stage >= 0)
+                    ? android::base::StringPrintf("OTA UPDATE  /  STAGE %d OF %d", stage, max_stage)
+                    : "OTA UPDATE  /  SIDELOAD";
+      heading = "Installing update";
+      status_label = "writing payload";
+      dot = 1;
+      break;
+    case ERASING:
+      eyebrow = "STORAGE MAINTENANCE";
+      heading = "Erasing data";
+      status_label = "formatting partition";
+      dot = 4;
+      break;
+    case ERROR:
+      eyebrow = "OPERATION FAILED";
+      heading = "Error";
+      status_label = "aborted";
+      dot = 4;
+      break;
+    case NO_COMMAND:
+      eyebrow = "RECOVERY STANDBY";
+      heading = "No command";
+      status_label = "hold pwr + vol up";
+      dot = 3;
+      break;
+    case NONE:
+      break;
+  }
+
+  DrawAlaiEyebrow(px, y, scale, eyebrow, dot, true);
+  y += std::max(56, static_cast<int>(128.0f * scale));
+
+  if (progressBarType == DETERMINATE && alai_font_pct_tex_) {
+    float frac = std::clamp(progressScopeStart + progress * progressScopeSize, 0.0f, 1.0f);
+    int pct_int = static_cast<int>(std::lround(frac * 100.0f));
+    std::string num = std::to_string(pct_int);
+    float ps = scale * 0.98f;
+    float p_track = -8.0f * ps;
+    SetRgb(p.ink);
+    int nw = DrawAlaiText(k_alai_font_pct, alai_font_pct_tex_.get(), px - static_cast<int>(6 * ps),
+                          y, num, ps, p_track, true);
+    SetRgb(p.ink_ter);
+    DrawAlaiText(k_alai_font_pct, alai_font_pct_tex_.get(), px + nw + static_cast<int>(6 * ps),
+                 y + static_cast<int>(20 * ps), "%", ps * 0.40f, 0.0f, true);
+    y += static_cast<int>(k_alai_font_pct.line_height * ps * 0.94f);
+  } else {
+    float ds = scale * 0.96f;
+    SetRgb(dot == 4 ? p.danger : p.ink);
+    DrawAlaiText(k_alai_font_display, alai_font_display_tex_.get(), px, y, heading, ds,
+                 -3.6f * ds);
+    y += static_cast<int>(k_alai_font_display.line_height * ds * 1.18f);
+  }
+
+  // Flat razor-crisp progress rule (no glow, no gradient).
+  if (progressBarType != EMPTY) {
+    int bar_h = std::max(4, static_cast<int>(8.0f * scale));
+    SetRgb(p.track);
+    gr_fill(px, y, px + cw, y + bar_h);
+    if (progressBarType == DETERMINATE) {
+      float frac = std::clamp(progressScopeStart + progress * progressScopeSize, 0.0f, 1.0f);
+      int fw = static_cast<int>(std::lround(cw * frac));
+      if (fw > 0) {
+        SetRgb(p.ink);
+        gr_fill(px, y, px + fw, y + bar_h);
+      }
+    } else {
+      int seg_w = std::max(48, cw / 4);
+      int travel = std::max(1, cw - seg_w);
+      double t = std::fmod(indeterminate_phase_, 2.0);
+      double norm = (t <= 1.0) ? t : (2.0 - t);
+      int sx = px + static_cast<int>(norm * travel);
+      SetRgb(p.ink);
+      gr_fill(sx, y, sx + seg_w, y + bar_h);
+    }
+    y += bar_h + std::max(22, static_cast<int>(44.0f * scale));
+  }
+
+  if (progressBarType == DETERMINATE && alai_font_pct_tex_) {
+    float ls = scale * 0.95f;
+    SetRgb(p.ink);
+    DrawAlaiText(k_alai_font_label_b, alai_font_label_b_tex_.get(), px, y, heading, ls,
+                 -0.8f * ls);
+    y += static_cast<int>(k_alai_font_label_b.line_height * ls) +
+         std::max(14, static_cast<int>(22.0f * scale));
+    SetRgb(p.rule);
+    gr_fill(px, y, px + cw, y + std::max(1, static_cast<int>(2.0f * scale)));
+    y += std::max(16, static_cast<int>(28.0f * scale));
+  }
+
+  std::vector<std::pair<std::string, std::string>> ledger;
+  if (!install_package_label_.empty()) {
+    ledger.emplace_back("PACKAGE", install_package_label_);
+  }
+  if (android::base::GetBoolProperty("ro.build.ab_update", false)) {
+    std::string slot = android::base::GetProperty("ro.boot.slot_suffix", "");
+    if (android::base::StartsWith(slot, "_")) slot.erase(0, 1);
+    if (!slot.empty()) {
+      std::string next_slot = (slot == "a") ? "b (inactive)" : "a (inactive)";
+      ledger.emplace_back("TARGET", "slot " + next_slot);
+    }
+  }
+  ledger.emplace_back("STATUS", status_label);
+  y = DrawAlaiLedger(px, y, cw, scale, ledger);
+
+  const int footer_reserve =
+      std::max(margin_height_ / 2, static_cast<int>(44.0f * scale)) +
+      std::max(46, static_cast<int>(74.0f * scale)) + std::max(16, static_cast<int>(24.0f * scale));
+  const int log_bottom = h - footer_reserve;
+  const int log_top = y + std::max(28, static_cast<int>(56.0f * scale));
+  if (text_ != nullptr && log_bottom > log_top + 40) {
+    SetRgb(p.ink_ter);
+    DrawAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), px, log_top, "CONSOLE",
+                 0.88f * scale, 2.2f * scale);
+    const float log_s = 0.96f * scale;
+    const int log_step = std::max(22, static_cast<int>(38.0f * scale));
+    const int ly_min = log_top + std::max(26, static_cast<int>(42.0f * scale));
+    int row = static_cast<int>(text_row_);
+    std::vector<std::string> visible;
+    for (size_t count = 0; count < text_rows_; ++count) {
+      std::string line = text_[row] ? std::string(text_[row]) : "";
+      if (!line.empty()) visible.push_back(line);
+      --row;
+      if (row < 0) row = static_cast<int>(text_rows_) - 1;
+      if (static_cast<int>(visible.size()) * log_step >= (log_bottom - ly_min)) break;
+    }
+    std::reverse(visible.begin(), visible.end());
+    int ly = ly_min;
+    for (const auto& line : visible) {
+      if (ly + log_step > log_bottom) break;
+      SetRgb(p.ink_sec);
+      DrawAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), px, ly,
+                   FitAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), line, log_s, cw),
+                   log_s);
+      ly += log_step;
+    }
+  }
+
+  std::string f_left = (current_icon_ == NO_COMMAND) ? "HOLD PWR + VOL UP" : "OPERATION ACTIVE";
+  std::string f_right = (current_icon_ == ERROR) ? "PRESS PWR" : "DO NOT POWER OFF";
+  DrawAlaiFooter(px, cw, h, scale, f_left, f_right);
+}
+
+void ScreenRecoveryUI::DrawAlaiMenuScreenLocked(const std::vector<std::string>& /*help_message*/) {
+  const AlaiPalette& p = Palette();
+  const int w = ScreenWidth();
+  const int h = ScreenHeight();
+  const int px = std::max(margin_width_ + 16, static_cast<int>(w * 0.059f));
+  const int cw = std::max(120, w - px * 2);
+  const float scale = std::clamp(std::min(static_cast<float>(w) / 1080.0f,
+                                          static_cast<float>(h) / 2400.0f),
+                                 0.48f, 1.35f);
+
+  menu_hit_rects_.clear();
+  back_hit_rect_ = HitRect{};
+
+  SetRgb(p.bg);
+  gr_clear();
+
+  int rule_y = 0;
+  const int top_y = margin_height_ + std::max(12, static_cast<int>(16.0f * scale));
+  DrawAlaiTopBar(px, top_y, cw, rule_y);
+
+  const int footer_reserve =
+      std::max(margin_height_ / 2, static_cast<int>(44.0f * scale)) +
+      std::max(46, static_cast<int>(74.0f * scale)) + std::max(14, static_cast<int>(20.0f * scale));
+  const int content_bottom = h - footer_reserve;
+
+  // Derive screen metadata gracefully when called from generic ShowMenu() flows.
+  std::string eyebrow = screen_meta_.eyebrow;
+  std::string headline = screen_meta_.headline;
+  std::string subcopy = screen_meta_.subcopy;
+  std::string back_label = screen_meta_.back_label;
+  std::vector<std::pair<std::string, std::string>> ledger = screen_meta_.ledger;
+  int status_dot = screen_meta_.status_dot;
+  bool show_mark = screen_meta_.show_mark;
+  bool danger_rule = screen_meta_.danger_rule;
+
+  TextMenu* text_menu =
+      (menu_ && menu_->IsTextMenu()) ? static_cast<TextMenu*>(menu_.get()) : nullptr;
+  if (headline.empty()) {
+    if (text_menu && !text_menu->text_headers().empty()) {
+      headline = text_menu->text_headers()[0];
+      if (text_menu->text_headers().size() > 1) {
+        subcopy = text_menu->text_headers()[1];
+      }
+      if (eyebrow.empty()) {
+        eyebrow = "ALAI CLO  /  RECOVERY";
+      }
+      show_mark = false;
+    } else if (!title_lines_.empty()) {
+      eyebrow = "ALAI CLO  /  ANDROID 17";
+      headline = fastbootd_logo_enabled_ ? "Fastbootd" : "Recovery";
+      if (fastbootd_logo_enabled_) status_dot = 3;
+      for (size_t i = 1; i < title_lines_.size() && ledger.size() < 6; ++i) {
+        const std::string& line = title_lines_[i];
+        size_t pos = line.find(" - ");
+        if (pos == std::string::npos) pos = line.find(": ");
+        if (pos != std::string::npos) {
+          std::string k = ToUpperAscii(android::base::Trim(line.substr(0, pos)));
+          std::string v = android::base::Trim(line.substr(pos + (line[pos] == ':' ? 2 : 3)));
+          ledger.emplace_back(k, v);
+        } else {
+          ledger.emplace_back("INFO", line);
+        }
+      }
+    } else {
+      eyebrow = "ALAI CLO  /  ANDROID 17";
+      headline = "Recovery";
+    }
+  }
+
+  int y = rule_y + std::max(24, static_cast<int>(54.0f * scale));
+  if (!back_label.empty()) {
+    const float back_s = 1.00f * scale;
+    const int bh = std::max(38, static_cast<int>(56.0f * scale));
+    SetRgb(p.ink_sec);
+    int bw = DrawAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), px, y, back_label, back_s,
+                          1.8f * scale);
+    back_hit_rect_ = HitRect{ std::max(0, px - 16), std::max(0, y - 16),
+                              std::min(w, px + bw + 40), std::min(h, y + bh) };
+    y += std::max(36, static_cast<int>(68.0f * scale));
+  } else if (!eyebrow.empty()) {
+    DrawAlaiEyebrow(px, y, scale, eyebrow, status_dot, show_mark);
+    y += std::max(32, static_cast<int>(62.0f * scale));
+  }
+
+  if (status_dot == 4 && !back_label.empty() && !eyebrow.empty()) {
+    DrawAlaiEyebrow(px, y, scale, eyebrow, status_dot, false);
+    y += std::max(28, static_cast<int>(56.0f * scale));
+  }
+
+  // Tight-tracked display headline (auto-fits width).
+  float disp_s = 0.98f * scale;
+  float disp_track = -3.8f * disp_s;
+  int disp_w = MeasureAlaiText(k_alai_font_display, alai_font_display_tex_.get(), headline, disp_s,
+                               disp_track);
+  if (disp_w > cw && disp_w > 0) {
+    disp_s *= static_cast<float>(cw) / static_cast<float>(disp_w);
+    disp_track = -3.8f * disp_s;
+  }
+  SetRgb(p.ink);
+  DrawAlaiText(k_alai_font_display, alai_font_display_tex_.get(),
+               px - static_cast<int>(3.0f * disp_s), y, headline, disp_s, disp_track);
+  y += static_cast<int>(k_alai_font_display.line_height * disp_s) +
+       std::max(10, static_cast<int>(16.0f * scale));
+
+  if (!subcopy.empty()) {
+    const float sub_s = 0.72f * scale;
+    SetRgb(danger_rule ? p.danger : p.ink_sec);
+    DrawAlaiText(k_alai_font_label, alai_font_label_tex_.get(), px, y,
+                 FitAlaiText(k_alai_font_label, alai_font_label_tex_.get(), subcopy, sub_s, cw),
+                 sub_s);
+    y += static_cast<int>(k_alai_font_label.line_height * sub_s) +
+         std::max(12, static_cast<int>(24.0f * scale));
+  }
+
+  SetRgb(danger_rule ? p.danger : p.rule_strong);
+  gr_fill(px, y, px + cw,
+          y + std::max(danger_rule ? 2 : 1, static_cast<int>((danger_rule ? 3.0f : 2.0f) * scale)));
+  y += std::max(12, static_cast<int>(24.0f * scale));
+
+  if (!ledger.empty()) {
+    y = DrawAlaiLedger(px, y, cw, scale, ledger);
+    y += std::max(24, static_cast<int>(54.0f * scale));
+  }
+
+  if (text_menu != nullptr) {
+    size_t count = text_menu->ItemsCount();
+    std::string sec_hdr = "ACTIONS";
+    std::string overflow_str;
+    if (text_menu->ItemsOverflow(&overflow_str)) {
+      sec_hdr = android::base::StringPrintf("ACTIONS  /  %zu OF %zu", text_menu->selection() + 1,
+                                            count);
+    }
+    SetRgb(p.ink_ter);
+    DrawAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), px, y, sec_hdr, 0.88f * scale,
+                 2.4f * scale);
+    y += std::max(22, static_cast<int>(38.0f * scale));
+    SetRgb(p.rule_strong);
+    gr_fill(px, y, px + cw, y + std::max(1, static_cast<int>(2.0f * scale)));
+
+    const int avail_h = std::max(60, content_bottom - y - std::max(16, static_cast<int>(28.0f * scale)));
+    const int min_row_h = std::max(48, static_cast<int>(76.0f * scale));
+    const int target_row_h = std::max(min_row_h, static_cast<int>((count <= 4 ? 148.0f : 134.0f) * scale));
+    const int max_vis_rows = std::max(1, avail_h / min_row_h);
+    const size_t vis_count = std::min(count, static_cast<size_t>(max_vis_rows));
+    const int row_h = std::clamp(avail_h / static_cast<int>(vis_count), min_row_h, target_row_h);
+
+    size_t start_idx = text_menu->MenuStart();
+    if (text_menu->selection() < start_idx) {
+      start_idx = text_menu->selection();
+    } else if (text_menu->selection() >= start_idx + vis_count) {
+      start_idx = text_menu->selection() - vis_count + 1;
+    }
+    size_t end_idx = std::min(count, start_idx + vis_count);
+
+    const float idx_s = 0.96f * scale;
+    const float lbl_s = 0.96f * scale;
+    const float tr_s = 0.96f * scale;
+    const int idx_w = std::max(48, static_cast<int>(92.0f * scale));
+    const int radius = std::max(2, static_cast<int>(4.0f * scale));
+    const int sel_pad_x = std::max(8, static_cast<int>(14.0f * scale));
+    const int sel_pad_y = std::max(2, static_cast<int>(4.0f * scale));
+    const bool long_press = IsLongPress();
+
+    for (size_t i = start_idx; i < end_idx; ++i) {
+      bool sel = (i == text_menu->selection());
+      bool is_danger = (i < screen_meta_.row_meta.size()) && screen_meta_.row_meta[i].danger;
+      std::string idx_txt = (i < screen_meta_.row_meta.size() &&
+                             !screen_meta_.row_meta[i].index.empty())
+                                ? screen_meta_.row_meta[i].index
+                                : android::base::StringPrintf("%02zu", i + 1);
+      std::string tr_txt = (i < screen_meta_.row_meta.size())
+                               ? screen_meta_.row_meta[i].trailing
+                               : "";
+      if (sel && tr_txt.empty()) {
+        tr_txt = long_press ? "HOLD" : "ENTER";
+      }
+
+      const uint8_t* fg = p.ink;
+      const uint8_t* meta_fg = p.ink_ter;
+      if (sel) {
+        SetRgb(is_danger ? p.danger_fill : (long_press ? p.amber : p.sel_bg));
+        gr_rounded_fill(px - sel_pad_x, y + sel_pad_y, px + cw + sel_pad_x, y + row_h - sel_pad_y,
+                        radius);
+        fg = is_danger ? p.danger_fg : p.sel_fg;
+        meta_fg = is_danger ? p.danger_meta : p.sel_meta;
+      } else if (is_danger) {
+        fg = p.danger;
+        meta_fg = p.danger;
+      }
+
+      int idx_lh = static_cast<int>(k_alai_font_mono.line_height * idx_s);
+      int lbl_lh = static_cast<int>(k_alai_font_label.line_height * lbl_s);
+      int tr_lh = static_cast<int>(k_alai_font_mono.line_height * tr_s);
+      int tr_w = MeasureAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), tr_txt, tr_s,
+                                 1.4f * scale);
+      int lbl_max_w = std::max(60, cw - idx_w - tr_w - std::max(16, static_cast<int>(28.0f * scale)));
+
+      int text_in_x = sel ? (px + static_cast<int>(10.0f * scale)) : px;
+      SetRgb(meta_fg);
+      DrawAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), text_in_x, y + (row_h - idx_lh) / 2,
+                   idx_txt, idx_s);
+
+      const AlaiFontMetrics& lfm = sel ? k_alai_font_label_b : k_alai_font_label;
+      const GRSurface* ltex = sel ? alai_font_label_b_tex_.get() : alai_font_label_tex_.get();
+      std::string row_label = android::base::Trim(text_menu->TextItem(i));
+      SetRgb(fg);
+      DrawAlaiText(lfm, ltex, px + idx_w, y + (row_h - lbl_lh) / 2,
+                   FitAlaiText(lfm, ltex, row_label, lbl_s, lbl_max_w, -0.7f * lbl_s), lbl_s,
+                   -0.7f * lbl_s);
+
+      if (!tr_txt.empty()) {
+        int tx = px + cw - tr_w - (sel ? static_cast<int>(10.0f * scale) : 0);
+        SetRgb(sel ? fg : meta_fg);
+        DrawAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), tx, y + (row_h - tr_lh) / 2,
+                     tr_txt, tr_s, 1.4f * scale);
+      }
+
+      if (!sel) {
+        SetRgb(p.rule);
+        gr_fill(px, y + row_h - 1, px + cw, y + row_h + (scale >= 0.9f ? 1 : 0));
+      }
+
+      menu_hit_rects_.emplace_back(
+          i, HitRect{ std::max(0, px - sel_pad_x), y, std::min(w, px + cw + sel_pad_x), y + row_h });
+      y += row_h;
+    }
+  } else if (menu_) {
+    // GraphicMenu fallback.
+    y += menu_->DrawHeader(px, y);
+    y += menu_->DrawItems(px, y, w, IsLongPress());
+  }
+
+  // Optional note block (e.g. Fastbootd tip on Reboot submenu).
+  if (!screen_meta_.note_lines.empty() && y + 110 < content_bottom) {
+    int ny = y + std::max(28, static_cast<int>(56.0f * scale));
+    SetRgb(p.ink_ter);
+    DrawAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), px, ny, "NOTE", 0.88f * scale,
+                 2.4f * scale);
+    ny += std::max(22, static_cast<int>(40.0f * scale));
+    float note_s = 0.66f * scale;
+    int note_step = std::max(20, static_cast<int>(36.0f * scale));
+    for (const auto& nl : screen_meta_.note_lines) {
+      if (ny + note_step > content_bottom) break;
+      SetRgb(p.ink_sec);
+      DrawAlaiText(k_alai_font_label, alai_font_label_tex_.get(), px, ny,
+                   FitAlaiText(k_alai_font_label, alai_font_label_tex_.get(), nl, note_s, cw),
+                   note_s);
+      ny += note_step;
+    }
+  } else if (text_ != nullptr && y + 100 < content_bottom) {
+    // Raw minimal terminal console log (shown only when log lines exist).
+    const float log_s = 0.94f * scale;
+    const int log_step = std::max(20, static_cast<int>(34.0f * scale));
+    std::vector<std::string> recent;
+    int row = static_cast<int>(text_row_);
+    for (size_t count = 0; count < text_rows_; ++count) {
+      std::string line = text_[row] ? std::string(text_[row]) : "";
+      if (!line.empty()) recent.push_back(line);
+      --row;
+      if (row < 0) row = static_cast<int>(text_rows_) - 1;
+      if (recent.size() >= 6) break;
+    }
+    if (!recent.empty()) {
+      std::reverse(recent.begin(), recent.end());
+      int ly = y + std::max(28, static_cast<int>(56.0f * scale));
+      SetRgb(p.ink_ter);
+      DrawAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), px, ly, "LOG", 0.88f * scale,
+                   2.4f * scale);
+      ly += std::max(22, static_cast<int>(38.0f * scale));
+      for (const auto& line : recent) {
+        if (ly + log_step > content_bottom) break;
+        SetRgb(p.ink_sec);
+        DrawAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), px, ly,
+                     FitAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), line, log_s, cw),
+                     log_s);
+        ly += log_step;
+      }
+    }
+  }
+
+  std::string f_left = screen_meta_.footer_left;
+  if (f_left.empty()) {
+    f_left = HasThreeButtons() ? "VOL +/-  MOVE     PWR  SELECT"
+                               : "BUTTON  MOVE     HOLD  SELECT";
+  }
+  std::string f_right = screen_meta_.footer_right;
+  if (f_right.empty()) {
+    f_right = IsDirectTapSupported() ? "TOUCH ON" : "";
+  }
+  DrawAlaiFooter(px, cw, h, scale, f_left, f_right);
+}
+
+int ScreenRecoveryUI::HandleMenuTapLocked(int x, int y, int selected, bool& activate_out,
+                                          bool& back_out) const {
+  activate_out = false;
+  back_out = false;
+  if (back_hit_rect_.contains(x, y)) {
+    back_out = true;
+    return selected;
+  }
+  for (const auto& entry : menu_hit_rects_) {
+    if (entry.second.contains(x, y)) {
+      int tapped = static_cast<int>(entry.first);
+      if (tapped == selected) {
+        activate_out = true;
+      }
+      return tapped;
+    }
+  }
+  return selected;
+}
+
 // Redraws everything on the screen. Does not flip pages. Should only be called with updateMutex
 // locked.
 void ScreenRecoveryUI::draw_screen_locked() {
   if (!show_text) {
+    if (!IsWearable() && HasAlaiFonts()) {
+      DrawAlaiProgressScreenLocked();
+      return;
+    }
     draw_background_locked();
     draw_foreground_locked();
     return;
   }
 
-  gr_color(0, 0, 0, 255);
+  if (!IsWearable() && HasAlaiFonts() && menu_ != nullptr) {
+    DrawAlaiMenuScreenLocked(GetMenuHelpMessage());
+    return;
+  }
+
+  const AlaiPalette& p = Palette();
+  SetRgb(p.bg);
   gr_clear();
 
-  draw_menu_and_text_buffer_locked(GetMenuHelpMessage());
+  draw_menu_and_text_buffer_locked(menu_ ? GetMenuHelpMessage() : std::vector<std::string>{});
 }
 
 // Draws the menu and text buffer on the screen. Should only be called with updateMutex locked.
 void ScreenRecoveryUI::draw_menu_and_text_buffer_locked(
     const std::vector<std::string>& help_message) {
-  int y = margin_height_;
+  const int width = ScreenWidth();
+  const int height = ScreenHeight();
+  const int pad_x = std::max(margin_width_ + kMenuIndent, width / 18);
+  const int content_x = pad_x + std::max(12, char_width_);
+  int y = margin_height_ + std::max(char_height_, height / 36);
 
   if (fastbootd_logo_ && fastbootd_logo_enabled_) {
-    // Try to get this centered on screen.
-    auto width = gr_get_width(fastbootd_logo_.get());
-    auto height = gr_get_height(fastbootd_logo_.get());
-    auto centered_x = ScreenWidth() / 2 - width / 2;
-    DrawSurface(fastbootd_logo_.get(), 0, 0, width, height, centered_x, y);
-    y += height;
+    auto logo_w = gr_get_width(fastbootd_logo_.get());
+    auto logo_h = gr_get_height(fastbootd_logo_.get());
+    auto centered_x = width / 2 - logo_w / 2;
+    DrawSurface(fastbootd_logo_.get(), 0, 0, logo_w, logo_h, centered_x, y);
+    y += logo_h + char_height_;
   }
+
+  // Reserve a clean bottom footer strip for navigation hints.
+  const int footer_pad_y = std::max(10, char_height_ / 2);
+  const int footer_lines = static_cast<int>(help_message.size());
+  const int footer_h =
+      footer_lines > 0 ? footer_lines * (char_height_ + 4) + footer_pad_y * 2 : 0;
+  const int footer_top = height - margin_height_ - footer_h;
 
   if (menu_) {
-    int x = margin_width_ + kMenuIndent;
-
-    SetColor(UIElement::INFO);
-
+    // Header zone: title lines centered cleanly.
     for (size_t i = 0; i < title_lines_.size(); i++) {
-      y += DrawTextLine(x, y, title_lines_[i], i == 0);
+      const std::string& line = title_lines_[i];
+      const int text_w = gr_measure(gr_sys_font(), line.c_str());
+      const int tx = std::max(pad_x, (width - text_w) / 2);
+      if (i == 0) {
+        SetColor(UIElement::INFO);
+      } else {
+        SetColor(UIElement::LOG);
+      }
+      y += DrawTextLine(tx, y, line, i == 0);
+      if (i == 0) {
+        y += std::max(4, char_height_ / 4);
+      }
     }
 
-    y += DrawTextLines(x, y, help_message);
+    y += std::max(8, char_height_ / 2);
+    y += DrawHorizontalRule(y);
+    y += std::max(10, char_height_ / 2);
 
-    y += menu_->DrawHeader(x, y);
-    y += menu_->DrawItems(x, y, ScreenWidth(), IsLongPress());
+    // Optional menu header (e.g., wipe confirmation or submenu title).
+    y += menu_->DrawHeader(content_x, y);
+
+    // Menu items with roomy pill styling spanning the content width.
+    y += menu_->DrawItems(content_x, y, width, IsLongPress());
   }
 
-  // Display from the bottom up, until we hit the top of the screen, the bottom of the menu, or
-  // we've displayed the entire text buffer.
-  SetColor(UIElement::LOG);
-  int row = text_row_;
-  size_t count = 0;
-  for (int ty = ScreenHeight() - margin_height_ - char_height_; ty >= y && count < text_rows_;
-       ty -= char_height_, ++count) {
-    DrawTextLine(margin_width_, ty, text_[row], false);
-    --row;
-    if (row < 0) row = text_rows_ - 1;
+  // Bottom console zone for recovery log output (above the footer bar).
+  const int log_bottom = footer_top - std::max(8, char_height_ / 2);
+  const int log_top_limit = y + std::max(8, char_height_ / 2);
+  if (log_bottom >= log_top_limit) {
+    gr_color(38, 44, 59, 255);
+    gr_fill(pad_x, y + 4, width - pad_x, y + 6);
+
+    SetColor(UIElement::LOG);
+    int row = text_row_;
+    size_t count = 0;
+    for (int ty = log_bottom - char_height_; ty >= log_top_limit && count < text_rows_;
+         ty -= (char_height_ + 2), ++count) {
+      DrawTextLine(pad_x, ty, text_[row], false);
+      --row;
+      if (row < 0) row = text_rows_ - 1;
+    }
+  }
+
+  // Elevated bottom footer strip pinned to the bottom of the screen.
+  if (footer_h > 0) {
+    gr_color(17, 20, 28, 255);
+    gr_fill(0, footer_top, width, height);
+    gr_color(38, 44, 59, 255);
+    gr_fill(0, footer_top, width, footer_top + 2);
+
+    int fy = footer_top + footer_pad_y;
+    SetColor(UIElement::INFO);
+    for (const auto& line : help_message) {
+      const int text_w = gr_measure(gr_sys_font(), line.c_str());
+      const int fx = std::max(pad_x, (width - text_w) / 2);
+      fy += DrawTextLine(fx, fy, line, false);
+    }
   }
 }
 
@@ -765,7 +1676,7 @@ void ScreenRecoveryUI::update_screen_locked() {
 // Updates only the progress bar, if possible, otherwise redraws the screen.
 // Should only be called with updateMutex locked.
 void ScreenRecoveryUI::update_progress_locked() {
-  if (show_text || !pagesIdentical) {
+  if (show_text || !pagesIdentical || (!IsWearable() && HasAlaiFonts())) {
     draw_screen_locked();  // Must redraw the whole screen
     pagesIdentical = true;
   } else {
@@ -785,18 +1696,24 @@ void ScreenRecoveryUI::ProgressThreadLoop() {
       // update the installation animation, if active
       // skip this if we have a text overlay (too expensive to update)
       if ((current_icon_ == INSTALLING_UPDATE || current_icon_ == ERASING) && !show_text) {
-        if (!intro_done_) {
-          if (current_frame_ == intro_frames_.size() - 1) {
-            intro_done_ = true;
-            current_frame_ = 0;
-          } else {
-            ++current_frame_;
+        if (!IsWearable() && HasAlaiFonts()) {
+          if (progressBarType == INDETERMINATE) {
+            indeterminate_phase_ += interval * 1.15;
+            redraw = true;
           }
         } else {
-          current_frame_ = (current_frame_ + 1) % loop_frames_.size();
+          if (!intro_done_) {
+            if (current_frame_ == intro_frames_.size() - 1) {
+              intro_done_ = true;
+              current_frame_ = 0;
+            } else {
+              ++current_frame_;
+            }
+          } else {
+            current_frame_ = (current_frame_ + 1) % loop_frames_.size();
+          }
+          redraw = true;
         }
-
-        redraw = true;
       }
 
       // move the progress bar forward on timed intervals, if configured
@@ -958,6 +1875,7 @@ bool ScreenRecoveryUI::Init(const std::string& locale) {
   LoadWipeDataMenuText();
 
   LoadAnimation();
+  LoadAlaiAssets();
 
   // Keep the progress bar updated, even when the process is otherwise busy.
   progress_thread_ = std::thread(&ScreenRecoveryUI::ProgressThreadLoop, this);
@@ -1247,20 +2165,45 @@ size_t ScreenRecoveryUI::ShowMenu(std::unique_ptr<Menu>&& menu, bool menu_only,
 
   // Starts and displays the menu
   menu_ = std::move(menu);
+  SetDirectTapEnabled(!IsWearable() && HasAlaiFonts());
   Redraw();
 
   int selected = menu_->selection();
   int chosen_item = -1;
-  while (chosen_item < 0) {
+  bool back_requested = false;
+  while (chosen_item < 0 && !back_requested) {
     int key = WaitKey();
     if (key == static_cast<int>(KeyError::INTERRUPTED)) {  // WaitKey() was interrupted.
+      SetDirectTapEnabled(false);
       return static_cast<size_t>(KeyError::INTERRUPTED);
+    }
+    if (key == static_cast<int>(KeyError::TOUCH_TAP)) {
+      int tx = 0;
+      int ty = 0;
+      if (ConsumePendingTap(&tx, &ty)) {
+        bool activate = false;
+        bool back = false;
+        int tapped_sel = selected;
+        {
+          std::lock_guard<std::mutex> lg(updateMutex);
+          tapped_sel = HandleMenuTapLocked(tx, ty, selected, activate, back);
+        }
+        if (back) {
+          back_requested = true;
+        } else if (activate) {
+          chosen_item = tapped_sel;
+        } else if (tapped_sel != selected) {
+          selected = SelectMenu(tapped_sel);
+        }
+      }
+      continue;
     }
     if (key == static_cast<int>(KeyError::TIMED_OUT)) {  // WaitKey() timed out.
       if (WasTextEverVisible()) {
         continue;
       } else {
         LOG(INFO) << "Timed out waiting for key input; rebooting.";
+        SetDirectTapEnabled(false);
         menu_.reset();
         Redraw();
         return static_cast<size_t>(KeyError::TIMED_OUT);
@@ -1268,6 +2211,10 @@ size_t ScreenRecoveryUI::ShowMenu(std::unique_ptr<Menu>&& menu, bool menu_only,
     }
 
     bool visible = IsTextVisible();
+    if (key == KEY_BACK && !screen_meta_.back_label.empty()) {
+      back_requested = true;
+      continue;
+    }
     int action = key_handler(key, visible);
     if (action < 0) {
       switch (action) {
@@ -1294,9 +2241,13 @@ size_t ScreenRecoveryUI::ShowMenu(std::unique_ptr<Menu>&& menu, bool menu_only,
     }
   }
 
+  SetDirectTapEnabled(false);
   menu_.reset();
   Redraw();
 
+  if (back_requested) {
+    return static_cast<size_t>(KeyError::BACK);
+  }
   return chosen_item;
 }
 
@@ -1315,6 +2266,27 @@ size_t ScreenRecoveryUI::ShowMenu(const std::vector<std::string>& headers,
 size_t ScreenRecoveryUI::ShowPromptWipeDataMenu(const std::vector<std::string>& backup_headers,
                                                 const std::vector<std::string>& backup_items,
                                                 const std::function<int(int, bool)>& key_handler) {
+  if (!IsWearable() && HasAlaiFonts()) {
+    AlaiScreenMeta saved = screen_meta_;
+    AlaiScreenMeta meta;
+    meta.eyebrow = "RECOVERY WARNING";
+    meta.headline = "Data error";
+    meta.subcopy = backup_headers.empty() ? "Android system cannot load." : backup_headers[0];
+    meta.status_dot = 3;
+    meta.show_mark = false;
+    meta.danger_rule = true;
+    meta.row_meta = {
+      { "01", "DEFAULT", false },
+      { "02", "ERASE", true },
+    };
+    meta.footer_left = "VOL +/-  MOVE     PWR  CONFIRM";
+    meta.footer_right = "TRY AGAIN DEFAULT";
+    SetAlaiScreenMeta(meta);
+    size_t res = ShowMenu(backup_headers, backup_items, 0, true, key_handler);
+    SetAlaiScreenMeta(saved);
+    return (res == static_cast<size_t>(KeyError::BACK)) ? 0 : res;
+  }
+
   auto wipe_data_menu = CreateMenu(wipe_data_menu_header_text_.get(),
                                    { try_again_text_.get(), factory_data_reset_text_.get() },
                                    backup_headers, backup_items, 0);
@@ -1328,6 +2300,32 @@ size_t ScreenRecoveryUI::ShowPromptWipeDataMenu(const std::vector<std::string>& 
 size_t ScreenRecoveryUI::ShowPromptWipeDataConfirmationMenu(
     const std::vector<std::string>& backup_headers, const std::vector<std::string>& backup_items,
     const std::function<int(int, bool)>& key_handler) {
+  if (!IsWearable() && HasAlaiFonts()) {
+    AlaiScreenMeta saved = screen_meta_;
+    AlaiScreenMeta meta;
+    meta.back_label = "<-  CANCEL";
+    meta.eyebrow = "DESTRUCTIVE ACTION";
+    meta.headline = "Wipe data?";
+    meta.subcopy = "This action cannot be undone.";
+    meta.status_dot = 4;
+    meta.show_mark = false;
+    meta.danger_rule = true;
+    meta.note_lines = {
+      "Erases all personal files, installed apps,",
+      "settings and encryption keys on /data.",
+    };
+    meta.row_meta = {
+      { "01", "DEFAULT", false },
+      { "02", "ERASE", true },
+    };
+    meta.footer_left = "VOL +/-  MOVE     PWR  CONFIRM";
+    meta.footer_right = "CANCEL DEFAULT";
+    SetAlaiScreenMeta(meta);
+    size_t res = ShowMenu(backup_headers, backup_items, 0, true, key_handler);
+    SetAlaiScreenMeta(saved);
+    return (res == static_cast<size_t>(KeyError::BACK)) ? 0 : res;
+  }
+
   auto confirmation_menu =
       CreateMenu(wipe_data_confirmation_text_.get(),
                  { cancel_wipe_data_text_.get(), factory_data_reset_text_.get() }, backup_headers,

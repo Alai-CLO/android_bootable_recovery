@@ -66,11 +66,17 @@ void Device::ResetUI(RecoveryUI* ui) {
 void Device::RemoveMenuItemForAction(Device::BuiltinAction action) {
   g_menu_actions.erase(
       std::remove_if(g_menu_actions.begin(), g_menu_actions.end(),
-                     [action](const auto& entry) { return entry.second == action; }));
+                     [action](const auto& entry) { return entry.second == action; }),
+      g_menu_actions.end());
   CHECK(!g_menu_actions.empty());
 
   // Re-populate the menu items.
   PopulateMenuItems();
+}
+
+bool Device::HasMenuItemForAction(Device::BuiltinAction action) const {
+  return std::any_of(g_menu_actions.cbegin(), g_menu_actions.cend(),
+                     [action](const auto& entry) { return entry.second == action; });
 }
 
 const std::vector<std::string>& Device::GetMenuItems() {

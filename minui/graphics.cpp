@@ -16,6 +16,7 @@
 
 #include "graphics.h"
 
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -299,6 +300,177 @@ void gr_fill(int x1, int y1, int x2, int y2) {
         incr_x(&px, row_pixels);
       }
       incr_y(&p, row_pixels);
+    }
+  }
+}
+
+static inline void blend_pixel_xy(int x, int y, uint8_t coverage, int row_pixels) {
+  if (coverage == 0 || outside(x, y)) return;
+  uint8_t base_a = get_alpha(gr_current);
+  if (base_a == 0) return;
+  uint8_t a = (coverage == 255) ? base_a : static_cast<uint8_t>((base_a * coverage) / 255);
+  if (a == 0) return;
+  uint32_t* px = PixelAt(gr_draw, x, y, row_pixels);
+  *px = pixel_blend(a, *px);
+}
+
+void gr_rounded_fill(int x1, int y1, int x2, int y2, int radius) {
+  if (x2 <= x1 || y2 <= y1) return;
+  if (radius <= 0) {
+    gr_fill(x1, y1, x2, y2);
+    return;
+  }
+
+  int w = x2 - x1;
+  int h = y2 - y1;
+  int r = radius;
+  if (r * 2 > w) r = w / 2;
+  if (r * 2 > h) r = h / 2;
+
+  int sx1 = x1 + overscan_offset_x;
+  int sy1 = y1 + overscan_offset_y;
+  int sx2 = x2 + overscan_offset_x;
+  int sy2 = y2 + overscan_offset_y;
+
+  int fb_w = gr_fb_width();
+  int fb_h = gr_fb_height();
+  int cx_min = sx1 < overscan_offset_x ? overscan_offset_x : sx1;
+  int cy_min = sy1 < overscan_offset_y ? overscan_offset_y : sy1;
+  int cx_max = sx2 > overscan_offset_x + fb_w ? overscan_offset_x + fb_w : sx2;
+  int cy_max = sy2 > overscan_offset_y + fb_h ? overscan_offset_y + fb_h : sy2;
+  if (cx_max <= cx_min || cy_max <= cy_min) return;
+
+  uint8_t base_a = get_alpha(gr_current);
+  if (base_a == 0) return;
+  int row_pixels = gr_draw->row_bytes / gr_draw->pixel_bytes;
+  float rf = static_cast<float>(r);
+
+  for (int y = cy_min; y < cy_max; ++y) {
+    int local_y = y - sy1;
+    bool in_corner_y = (local_y < r) || (local_y >= h - r);
+    if (!in_corner_y) {
+      uint32_t* px = PixelAt(gr_draw, cx_min, y, row_pixels);
+      for (int x = cx_min; x < cx_max; ++x) {
+        *px = pixel_blend(base_a, *px);
+        incr_x(&px, row_pixels);
+      }
+      continue;
+    }
+
+    float dy = (local_y < r) ? (rf - (static_cast<float>(local_y) + 0.5f))
+                             : ((static_cast<float>(local_y) + 0.5f) - static_cast<float>(h - r));
+    for (int x = cx_min; x < cx_max; ++x) {
+      int local_x = x - sx1;
+      if (local_x >= r && local_x < w - r) {
+        uint32_t* px = PixelAt(gr_draw, x, y, row_pixels);
+        *px = pixel_blend(base_a, *px);
+        continue;
+      }
+      float dx = (local_x < r) ? (rf - (static_cast<float>(local_x) + 0.5f))
+                               : ((static_cast<float>(local_x) + 0.5f) - static_cast<float>(w - r));
+      float dist = sqrtf(dx * dx + dy * dy);
+      float cov_f = rf + 0.5f - dist;
+      if (cov_f <= 0.0f) continue;
+      uint8_t cov = (cov_f >= 1.0f) ? 255 : static_cast<uint8_t>(cov_f * 255.0f + 0.5f);
+      blend_pixel_xy(x, y, cov, row_pixels);
+    }
+  }
+}
+
+void gr_circle(int cx, int cy, int radius) {
+  if (radius <= 0) return;
+  uint8_t base_a = get_alpha(gr_current);
+  if (base_a == 0) return;
+
+  int scx = cx + overscan_offset_x;
+  int scy = cy + overscan_offset_y;
+  int row_pixels = gr_draw->row_bytes / gr_draw->pixel_bytes;
+  float rf = static_cast<float>(radius);
+
+  for (int y = scy - radius - 1; y <= scy + radius + 1; ++y) {
+    float dy = static_cast<float>(y - scy);
+    for (int x = scx - radius - 1; x <= scx + radius + 1; ++x) {
+      float dx = static_cast<float>(x - scx);
+      float cov_f = rf + 0.5f - sqrtf(dx * dx + dy * dy);
+      if (cov_f <= 0.0f) continue;
+      uint8_t cov = (cov_f >= 1.0f) ? 255 : static_cast<uint8_t>(cov_f * 255.0f + 0.5f);
+      blend_pixel_xy(x, y, cov, row_pixels);
+    }
+  }
+}
+
+void gr_blit_alpha_scaled(const GRSurface* source, int sx, int sy, int sw, int sh, int dx, int dy,
+                          int dw, int dh) {
+  if (!source || source->pixel_bytes != 1) return;
+  if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
+  if (sx < 0 || sy < 0 || static_cast<size_t>(sx + sw) > source->width ||
+      static_cast<size_t>(sy + sh) > source->height) {
+    return;
+  }
+
+  uint8_t alpha_current = get_alpha(gr_current);
+  if (alpha_current == 0) return;
+
+  int ox = dx + overscan_offset_x;
+  int oy = dy + overscan_offset_y;
+  int fb_w = gr_fb_width();
+  int fb_h = gr_fb_height();
+  int x_start = ox < overscan_offset_x ? overscan_offset_x : ox;
+  int y_start = oy < overscan_offset_y ? overscan_offset_y : oy;
+  int x_end = (ox + dw) > (overscan_offset_x + fb_w) ? (overscan_offset_x + fb_w) : (ox + dw);
+  int y_end = (oy + dh) > (overscan_offset_y + fb_h) ? (overscan_offset_y + fb_h) : (oy + dh);
+  if (x_end <= x_start || y_end <= y_start) return;
+
+  int row_pixels = gr_draw->row_bytes / gr_draw->pixel_bytes;
+  const uint8_t* base = source->data();
+  int src_rb = static_cast<int>(source->row_bytes);
+
+  // Fast 1:1 path avoids resampling when native scale matches.
+  if (sw == dw && sh == dh) {
+    for (int y = y_start; y < y_end; ++y) {
+      int ry = sy + (y - oy);
+      const uint8_t* srow = base + ry * src_rb;
+      uint32_t* px = PixelAt(gr_draw, x_start, y, row_pixels);
+      for (int x = x_start; x < x_end; ++x, incr_x(&px, row_pixels)) {
+        uint8_t a = srow[sx + (x - ox)];
+        if (a == 0) continue;
+        if (alpha_current < 255) a = static_cast<uint8_t>((a * alpha_current) / 255);
+        *px = pixel_blend(a, *px);
+      }
+    }
+    return;
+  }
+
+  float scale_x = static_cast<float>(sw) / static_cast<float>(dw);
+  float scale_y = static_cast<float>(sh) / static_cast<float>(dh);
+  int sx_max = sx + sw - 1;
+  int sy_max = sy + sh - 1;
+
+  for (int y = y_start; y < y_end; ++y) {
+    float fsy = static_cast<float>(sy) + (static_cast<float>(y - oy) + 0.5f) * scale_y - 0.5f;
+    if (fsy < static_cast<float>(sy)) fsy = static_cast<float>(sy);
+    if (fsy > static_cast<float>(sy_max)) fsy = static_cast<float>(sy_max);
+    int y0 = static_cast<int>(fsy);
+    int y1 = (y0 < sy_max) ? (y0 + 1) : y0;
+    float wy = fsy - static_cast<float>(y0);
+    const uint8_t* r0 = base + y0 * src_rb;
+    const uint8_t* r1 = base + y1 * src_rb;
+    uint32_t* px = PixelAt(gr_draw, x_start, y, row_pixels);
+
+    for (int x = x_start; x < x_end; ++x, incr_x(&px, row_pixels)) {
+      float fsx = static_cast<float>(sx) + (static_cast<float>(x - ox) + 0.5f) * scale_x - 0.5f;
+      if (fsx < static_cast<float>(sx)) fsx = static_cast<float>(sx);
+      if (fsx > static_cast<float>(sx_max)) fsx = static_cast<float>(sx_max);
+      int x0 = static_cast<int>(fsx);
+      int x1 = (x0 < sx_max) ? (x0 + 1) : x0;
+      float wx = fsx - static_cast<float>(x0);
+
+      float v0 = r0[x0] * (1.0f - wx) + r0[x1] * wx;
+      float v1 = r1[x0] * (1.0f - wx) + r1[x1] * wx;
+      uint8_t a = static_cast<uint8_t>(v0 * (1.0f - wy) + v1 * wy + 0.5f);
+      if (a == 0) continue;
+      if (alpha_current < 255) a = static_cast<uint8_t>((a * alpha_current) / 255);
+      *px = pixel_blend(a, *px);
     }
   }
 }

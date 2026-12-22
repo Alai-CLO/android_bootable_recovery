@@ -68,6 +68,8 @@ RecoveryUI::RecoveryUI()
       max_brightness_file_(android::base::GetProperty("ro.recovery.ui.max_brightness_file",
                                                       DEFAULT_MAX_BRIGHTNESS_FILE)),
       touch_screen_allowed_(true),
+      direct_touch_allowed_(
+          android::base::GetBoolProperty("ro.recovery.ui.touch_direct", true)),
       fastbootd_logo_enabled_(false),
       touch_low_threshold_(android::base::GetIntProperty("ro.recovery.ui.touch_low_threshold",
                                                          kDefaultTouchLowThreshold)),
@@ -86,6 +88,15 @@ RecoveryUI::RecoveryUI()
       has_touch_screen(false),
       touch_slot_(0),
       is_bootreason_recovery_ui_(false),
+      has_abs_range_(false),
+      abs_min_x_(0),
+      abs_max_x_(0),
+      abs_min_y_(0),
+      abs_max_y_(0),
+      direct_tap_active_(false),
+      has_pending_tap_(false),
+      pending_tap_x_(0),
+      pending_tap_y_(0),
       screensaver_state_(ScreensaverState::DISABLED) {
   memset(key_pressed, 0, sizeof(key_pressed));
 }
@@ -166,6 +177,11 @@ bool RecoveryUI::Init(const std::string& /* locale */) {
 
   if (touch_screen_allowed_) {
     ev_iterate_touch_inputs(std::bind(&RecoveryUI::OnKeyDetected, this, std::placeholders::_1));
+    if (direct_touch_allowed_ &&
+        ev_get_abs_range(ABS_MT_POSITION_X, &abs_min_x_, &abs_max_x_) == 0 &&
+        ev_get_abs_range(ABS_MT_POSITION_Y, &abs_min_y_, &abs_max_y_) == 0) {
+      has_abs_range_ = true;
+    }
 
     // Parse /proc/cmdline to determine if it's booting into recovery with a bootreason of
     // "recovery_ui". This specific reason is set by some (wear) bootloaders, to allow an easier way
@@ -223,6 +239,46 @@ void RecoveryUI::OnTouchEvent() {
     direction = delta.x() < 0 ? SwipeDirection::LEFT : SwipeDirection::RIGHT;
   } else if (abs(delta.x()) < touch_low_threshold_ && abs(delta.y()) > touch_high_threshold_) {
     direction = delta.y() < 0 ? SwipeDirection::UP : SwipeDirection::DOWN;
+  } else if (direct_touch_allowed_ && has_abs_range_ && direct_tap_active_ &&
+             IsTextVisible() && abs(delta.x()) < touch_low_threshold_ &&
+             abs(delta.y()) < touch_low_threshold_) {
+    int fb_w = gr_fb_width();
+    int fb_h = gr_fb_height();
+    int raw_span_x = abs_max_x_ - abs_min_x_;
+    int raw_span_y = abs_max_y_ - abs_min_y_;
+    if (fb_w <= 0 || fb_h <= 0 || raw_span_x <= 0 || raw_span_y <= 0) {
+      return;
+    }
+    double nx = static_cast<double>(touch_pos_.x() - abs_min_x_) / static_cast<double>(raw_span_x);
+    double ny = static_cast<double>(touch_pos_.y() - abs_min_y_) / static_cast<double>(raw_span_y);
+    nx = std::max(0.0, std::min(1.0, nx));
+    ny = std::max(0.0, std::min(1.0, ny));
+    double rx = nx;
+    double ry = ny;
+    switch (gr_get_rotation()) {
+      case GRRotation::RIGHT:
+        rx = ny;
+        ry = 1.0 - nx;
+        break;
+      case GRRotation::DOWN:
+        rx = 1.0 - nx;
+        ry = 1.0 - ny;
+        break;
+      case GRRotation::LEFT:
+        rx = 1.0 - ny;
+        ry = nx;
+        break;
+      case GRRotation::NONE:
+        break;
+    }
+    {
+      std::lock_guard<std::mutex> lg(key_queue_mutex);
+      pending_tap_x_ = std::max(0, std::min(fb_w - 1, static_cast<int>(rx * (fb_w - 1))));
+      pending_tap_y_ = std::max(0, std::min(fb_h - 1, static_cast<int>(ry * (fb_h - 1))));
+      has_pending_tap_ = true;
+    }
+    key_queue_cond.notify_one();
+    return;
   } else {
     LOG(DEBUG) << "Ignored " << delta.x() << " " << delta.y() << " (low: " << touch_low_threshold_
                << ", high: " << touch_high_threshold_ << ")";
@@ -497,7 +553,7 @@ int RecoveryUI::WaitKey() {
   // Time out after UI_WAIT_KEY_TIMEOUT_SEC, unless a USB cable is plugged in.
   do {
     bool rc = key_queue_cond.wait_for(lk, std::chrono::seconds(UI_WAIT_KEY_TIMEOUT_SEC), [this] {
-      return this->key_queue_len != 0 || key_interrupted_;
+      return this->key_queue_len != 0 || this->has_pending_tap_ || key_interrupted_;
     });
     if (key_interrupted_) {
       SetScreensaverState(ScreensaverState::NORMAL);
@@ -512,10 +568,12 @@ int RecoveryUI::WaitKey() {
           SetScreensaverState(ScreensaverState::OFF);
         }
       } else if (screensaver_state_ != ScreensaverState::NORMAL) {
-        // Drop the first key if it's changing from OFF to NORMAL.
+        // Drop the first key/tap if it's changing from OFF to NORMAL.
         if (screensaver_state_ == ScreensaverState::OFF) {
           if (key_queue_len > 0) {
             memcpy(&key_queue[0], &key_queue[1], sizeof(int) * --key_queue_len);
+          } else if (has_pending_tap_) {
+            has_pending_tap_ = false;
           }
         }
 
@@ -523,14 +581,33 @@ int RecoveryUI::WaitKey() {
         SetScreensaverState(ScreensaverState::NORMAL);
       }
     }
-  } while (IsUsbConnected() && key_queue_len == 0);
+  } while (IsUsbConnected() && key_queue_len == 0 && !has_pending_tap_);
 
   int key = static_cast<int>(KeyError::TIMED_OUT);
   if (key_queue_len > 0) {
     key = key_queue[0];
     memcpy(&key_queue[0], &key_queue[1], sizeof(int) * --key_queue_len);
+  } else if (has_pending_tap_) {
+    return static_cast<int>(KeyError::TOUCH_TAP);
   }
   return key;
+}
+
+void RecoveryUI::SetDirectTapEnabled(bool enabled) {
+  std::lock_guard<std::mutex> lg(key_queue_mutex);
+  direct_tap_active_ = enabled;
+  if (!enabled) {
+    has_pending_tap_ = false;
+  }
+}
+
+bool RecoveryUI::ConsumePendingTap(int* x, int* y) {
+  std::lock_guard<std::mutex> lg(key_queue_mutex);
+  if (!has_pending_tap_) return false;
+  if (x) *x = pending_tap_x_;
+  if (y) *y = pending_tap_y_;
+  has_pending_tap_ = false;
+  return true;
 }
 
 void RecoveryUI::CancelWaitKey() {
@@ -588,6 +665,7 @@ bool RecoveryUI::HasTouchScreen() const {
 void RecoveryUI::FlushKeys() {
   std::lock_guard<std::mutex> lg(key_queue_mutex);
   key_queue_len = 0;
+  has_pending_tap_ = false;
 }
 
 RecoveryUI::KeyAction RecoveryUI::CheckKey(int key, bool is_long_press) {

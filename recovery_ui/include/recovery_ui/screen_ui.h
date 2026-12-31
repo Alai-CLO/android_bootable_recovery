@@ -90,6 +90,14 @@ class Menu {
   // Sets the current selection to |sel|. Handle the overflow cases depending on if the menu is
   // scrollable.
   virtual int Select(int sel) = 0;
+  // Scroll the menu by |updown|, if scrollable.
+  virtual int Scroll(int updown) {
+    (void)updown;
+    return selection_;
+  }
+  virtual int Scroll(int updown, size_t /*max_visible*/) {
+    return Scroll(updown);
+  }
   // Displays the menu headers on the screen at offset x, y
   virtual int DrawHeader(int x, int y) const = 0;
   // Iterates over the menu items and displays each of them at offset x, y.
@@ -113,6 +121,9 @@ class TextMenu : public Menu {
            size_t initial_selection, int char_height, const DrawInterface& draw_funcs);
 
   int Select(int sel) override;
+  int Scroll(int updown) override;
+  int Scroll(int updown, size_t max_visible) override;
+  void SetMenuStart(size_t start);
   int DrawHeader(int x, int y) const override;
   int DrawItems(int x, int y, int screen_width, bool long_press) const override;
   bool IsTextMenu() const override {
@@ -255,6 +266,8 @@ class ScreenRecoveryUI : public RecoveryUI, public DrawInterface {
   // For Lid switch handle
   int SetSwCallback(int code, int value) override;
 
+  int MenuItemHeight() const override;
+
   // Swiss Utility v2 hooks.
   void SetAlaiScreenMeta(const AlaiScreenMeta& meta) override;
   void ClearAlaiScreenMeta() override;
@@ -302,6 +315,7 @@ class ScreenRecoveryUI : public RecoveryUI, public DrawInterface {
   // Sets the menu highlight to the given index, wrapping if necessary. Returns the actual item
   // selected.
   virtual int SelectMenu(int sel);
+  virtual int ScrollMenu(int updown);
 
   // Returns the help message displayed on top of the menu.
   virtual std::vector<std::string> GetMenuHelpMessage() const;
@@ -489,6 +503,8 @@ class ScreenRecoveryUI : public RecoveryUI, public DrawInterface {
   std::string install_package_label_;
   HitRect back_hit_rect_;
   std::vector<std::pair<size_t, HitRect>> menu_hit_rects_;
+  std::atomic<int> alai_row_h_{ 0 };
+  size_t alai_vis_count_{ 0 };
   double indeterminate_phase_{ 0.0 };
 
 };

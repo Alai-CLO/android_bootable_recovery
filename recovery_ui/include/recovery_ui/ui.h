@@ -285,6 +285,9 @@ class RecoveryUI {
   bool IsDirectTapSupported() const {
     return direct_touch_allowed_ && has_abs_range_;
   }
+  virtual int MenuItemHeight() const {
+    return 1;
+  }
 
   // Optional Swiss Utility metadata / theme hooks (no-op on legacy UI subclasses).
   virtual void SetAlaiScreenMeta(const AlaiScreenMeta& /*meta*/) {}
@@ -327,6 +330,9 @@ class RecoveryUI {
   const int touch_high_threshold_;
 
   void OnKeyDetected(int key_code);
+  void CalibrateTouch(int fd);
+  Point MapRawTouchToScreen(int raw_x, int raw_y) const;
+  void OnTouchTrack();
   void OnTouchEvent();
   int OnInputEvent(int fd, uint32_t epevents);
   void ProcessKey(int key_code, int updown);
@@ -363,8 +369,16 @@ class RecoveryUI {
   int touch_slot_;
   Point touch_pos_;
   Point touch_start_;
+  Point touch_track_;
+  int touch_raw_x_;
+  int touch_raw_y_;
+  int touch_calibrated_fd_;
   bool touch_finger_down_;
   bool touch_swiping_;
+  bool touch_saw_x_;
+  bool touch_saw_y_;
+  bool touch_reported_;
+  bool touch_scrolled_;
   bool is_bootreason_recovery_ui_;
   bool has_abs_range_;
   int abs_min_x_, abs_max_x_;

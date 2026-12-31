@@ -21,11 +21,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <functional>
 #include <string>
@@ -87,6 +89,15 @@ RecoveryUI::RecoveryUI()
       has_down_key(false),
       has_touch_screen(false),
       touch_slot_(0),
+      touch_raw_x_(0),
+      touch_raw_y_(0),
+      touch_calibrated_fd_(-1),
+      touch_finger_down_(false),
+      touch_swiping_(false),
+      touch_saw_x_(false),
+      touch_saw_y_(false),
+      touch_reported_(false),
+      touch_scrolled_(false),
       is_bootreason_recovery_ui_(false),
       has_abs_range_(false),
       abs_min_x_(0),
@@ -228,7 +239,95 @@ static SwipeDirection FlipSwipeDirection(SwipeDirection direction) {
   }
 }
 
+void RecoveryUI::CalibrateTouch(int fd) {
+  if (fd == touch_calibrated_fd_) {
+    return;
+  }
+
+  struct input_absinfo info_x = {};
+  struct input_absinfo info_y = {};
+  if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &info_x) == 0 &&
+      ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &info_y) == 0 &&
+      info_x.maximum > info_x.minimum && info_y.maximum > info_y.minimum) {
+    abs_min_x_ = info_x.minimum;
+    abs_max_x_ = info_x.maximum;
+    abs_min_y_ = info_y.minimum;
+    abs_max_y_ = info_y.maximum;
+    has_abs_range_ = true;
+    touch_calibrated_fd_ = fd;
+  }
+}
+
+Point RecoveryUI::MapRawTouchToScreen(int raw_x, int raw_y) const {
+  if (!has_abs_range_) {
+    return Point(raw_x, raw_y);
+  }
+  const int real_w = gr_fb_width_real();
+  const int real_h = gr_fb_height_real();
+  const int fb_w = gr_fb_width();
+  const int fb_h = gr_fb_height();
+  const int raw_span_x = abs_max_x_ - abs_min_x_;
+  const int raw_span_y = abs_max_y_ - abs_min_y_;
+  if (real_w <= 0 || real_h <= 0 || fb_w <= 0 || fb_h <= 0 ||
+      raw_span_x <= 0 || raw_span_y <= 0) {
+    return Point(raw_x, raw_y);
+  }
+
+  double nx = static_cast<double>(raw_x - abs_min_x_) / static_cast<double>(raw_span_x);
+  double ny = static_cast<double>(raw_y - abs_min_y_) / static_cast<double>(raw_span_y);
+  nx = std::max(0.0, std::min(1.0, nx));
+  ny = std::max(0.0, std::min(1.0, ny));
+  double rx = nx;
+  double ry = ny;
+  switch (gr_touch_rotation()) {
+    case GRRotation::RIGHT:
+      rx = ny;
+      ry = 1.0 - nx;
+      break;
+    case GRRotation::DOWN:
+      rx = 1.0 - nx;
+      ry = 1.0 - ny;
+      break;
+    case GRRotation::LEFT:
+      rx = 1.0 - ny;
+      ry = nx;
+      break;
+    case GRRotation::NONE:
+      break;
+  }
+
+  int sx = static_cast<int>(rx * (real_w - 1)) - gr_overscan_offset_x();
+  int sy = static_cast<int>(ry * (real_h - 1)) - gr_overscan_offset_y();
+  sx = std::max(0, std::min(fb_w - 1, sx));
+  sy = std::max(0, std::min(fb_h - 1, sy));
+  return Point(sx, sy);
+}
+
+void RecoveryUI::OnTouchTrack() {
+  if (!has_abs_range_ || !direct_tap_active_ || !IsTextVisible()) {
+    return;
+  }
+  const int step = MenuItemHeight();
+  if (step <= 0) {
+    return;
+  }
+  int dy = touch_pos_.y() - touch_track_.y();
+  while (abs(dy) >= step) {
+    // Natural scrolling: dragging up reveals lower menu items.
+    int key = (dy < 0) ? KEY_SCROLLDOWN : KEY_SCROLLUP;
+    ProcessKey(key, 1);
+    ProcessKey(key, 0);
+    touch_scrolled_ = true;
+    touch_track_.y(touch_track_.y() + (dy > 0 ? step : -step));
+    dy = touch_pos_.y() - touch_track_.y();
+  }
+}
+
 void RecoveryUI::OnTouchEvent() {
+  if (touch_scrolled_) {
+    touch_scrolled_ = false;
+    return;
+  }
   Point delta = touch_pos_ - touch_start_;
   SwipeDirection direction;
 
@@ -242,39 +341,10 @@ void RecoveryUI::OnTouchEvent() {
   } else if (direct_touch_allowed_ && has_abs_range_ && direct_tap_active_ &&
              IsTextVisible() && abs(delta.x()) < touch_low_threshold_ &&
              abs(delta.y()) < touch_low_threshold_) {
-    int fb_w = gr_fb_width();
-    int fb_h = gr_fb_height();
-    int raw_span_x = abs_max_x_ - abs_min_x_;
-    int raw_span_y = abs_max_y_ - abs_min_y_;
-    if (fb_w <= 0 || fb_h <= 0 || raw_span_x <= 0 || raw_span_y <= 0) {
-      return;
-    }
-    double nx = static_cast<double>(touch_pos_.x() - abs_min_x_) / static_cast<double>(raw_span_x);
-    double ny = static_cast<double>(touch_pos_.y() - abs_min_y_) / static_cast<double>(raw_span_y);
-    nx = std::max(0.0, std::min(1.0, nx));
-    ny = std::max(0.0, std::min(1.0, ny));
-    double rx = nx;
-    double ry = ny;
-    switch (gr_get_rotation()) {
-      case GRRotation::RIGHT:
-        rx = ny;
-        ry = 1.0 - nx;
-        break;
-      case GRRotation::DOWN:
-        rx = 1.0 - nx;
-        ry = 1.0 - ny;
-        break;
-      case GRRotation::LEFT:
-        rx = 1.0 - ny;
-        ry = nx;
-        break;
-      case GRRotation::NONE:
-        break;
-    }
     {
       std::lock_guard<std::mutex> lg(key_queue_mutex);
-      pending_tap_x_ = std::max(0, std::min(fb_w - 1, static_cast<int>(rx * (fb_w - 1))));
-      pending_tap_y_ = std::max(0, std::min(fb_h - 1, static_cast<int>(ry * (fb_h - 1))));
+      pending_tap_x_ = touch_start_.x();
+      pending_tap_y_ = touch_start_.y();
       has_pending_tap_ = true;
     }
     key_queue_cond.notify_one();
@@ -291,8 +361,8 @@ void RecoveryUI::OnTouchEvent() {
     return;
   }
 
-  // Flip swipe direction if screen is rotated upside down
-  if (gr_get_rotation() == GRRotation::DOWN) {
+  // Flip swipe direction only for uncalibrated raw coords on an upside-down display.
+  if (!has_abs_range_ && gr_get_rotation() == GRRotation::DOWN) {
     direction = FlipSwipeDirection(direction);
   }
 
@@ -344,13 +414,27 @@ int RecoveryUI::OnInputEvent(int fd, uint32_t epevents) {
 
   if (ev.type == EV_SYN) {
     if (touch_screen_allowed_ && ev.code == SYN_REPORT) {
-      // There might be multiple SYN_REPORT events. We should only detect a swipe after lifting the
-      // contact.
+      // There might be multiple SYN_REPORT events. Detect press once both axes are seen,
+      // track vertical drags while held, and finalize tap/swipe after lifting.
       if (touch_finger_down_ && !touch_swiping_) {
-        touch_start_ = touch_pos_;
-        touch_swiping_ = true;
+        if (touch_saw_x_ && touch_saw_y_) {
+          touch_pos_ = MapRawTouchToScreen(touch_raw_x_, touch_raw_y_);
+          touch_start_ = touch_track_ = touch_pos_;
+          touch_swiping_ = true;
+          touch_reported_ = true;
+          touch_scrolled_ = false;
+        }
+      } else if (touch_finger_down_ && touch_swiping_) {
+        touch_pos_ = MapRawTouchToScreen(touch_raw_x_, touch_raw_y_);
+        if (touch_reported_) {
+          OnTouchTrack();
+        }
       } else if (!touch_finger_down_ && touch_swiping_) {
+        touch_pos_ = MapRawTouchToScreen(touch_raw_x_, touch_raw_y_);
         touch_swiping_ = false;
+        touch_reported_ = false;
+        touch_saw_x_ = false;
+        touch_saw_y_ = false;
         OnTouchEvent();
       }
     }
@@ -379,6 +463,7 @@ int RecoveryUI::OnInputEvent(int fd, uint32_t epevents) {
   }
 
   if (touch_screen_allowed_ && ev.type == EV_ABS) {
+    CalibrateTouch(fd);
     if (ev.code == ABS_MT_SLOT) {
       touch_slot_ = ev.value;
     }
@@ -387,12 +472,14 @@ int RecoveryUI::OnInputEvent(int fd, uint32_t epevents) {
 
     switch (ev.code) {
       case ABS_MT_POSITION_X:
-        touch_pos_.x(ev.value);
+        touch_raw_x_ = ev.value;
+        touch_saw_x_ = true;
         touch_finger_down_ = true;
         break;
 
       case ABS_MT_POSITION_Y:
-        touch_pos_.y(ev.value);
+        touch_raw_y_ = ev.value;
+        touch_saw_y_ = true;
         touch_finger_down_ = true;
         break;
 

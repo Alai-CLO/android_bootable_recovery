@@ -41,6 +41,8 @@ static uint32_t gr_current = ~0;
 // gr_draw is owned by backends.
 static GRSurface* gr_draw = nullptr;
 static GRRotation rotation = GRRotation::NONE;
+static GRRotation touch_rotation = GRRotation::NONE;
+static bool has_touch_rotation_override = false;
 static PixelFormat pixel_format = PixelFormat::UNKNOWN;
 // The graphics backend list that provides fallback options for the default backend selection.
 // For example, it will fist try DRM, then try FBDEV if DRM is unavailable.
@@ -641,6 +643,22 @@ int gr_init(std::initializer_list<GraphicsBackend> backends) {
     gr_rotate(GRRotation::NONE);
   }
 
+  std::string touch_rotation_str =
+      android::base::GetProperty("ro.minui.default_touch_rotation", "");
+  if (!touch_rotation_str.empty()) {
+    if (touch_rotation_str == "ROTATION_RIGHT") {
+      gr_rotate_touch(GRRotation::RIGHT);
+    } else if (touch_rotation_str == "ROTATION_DOWN") {
+      gr_rotate_touch(GRRotation::DOWN);
+    } else if (touch_rotation_str == "ROTATION_LEFT") {
+      gr_rotate_touch(GRRotation::LEFT);
+    } else {
+      gr_rotate_touch(GRRotation::NONE);
+    }
+  } else {
+    touch_rotation = rotation;
+  }
+
   if (gr_draw->pixel_bytes != 4) {
     printf("gr_init: Only 4-byte pixel formats supported\n");
   }
@@ -668,6 +686,28 @@ int gr_fb_height() {
              : gr_draw->height - 2 * overscan_offset_y;
 }
 
+int gr_fb_width_real() {
+  return (rotation == GRRotation::LEFT || rotation == GRRotation::RIGHT) ? gr_draw->height
+                                                                         : gr_draw->width;
+}
+
+int gr_fb_height_real() {
+  return (rotation == GRRotation::LEFT || rotation == GRRotation::RIGHT) ? gr_draw->width
+                                                                         : gr_draw->height;
+}
+
+int gr_overscan_offset_x() {
+  return overscan_offset_x;
+}
+
+int gr_overscan_offset_y() {
+  return overscan_offset_y;
+}
+
+GRRotation gr_touch_rotation() {
+  return touch_rotation;
+}
+
 void gr_fb_blank(bool blank) {
   gr_backend->Blank(blank);
 }
@@ -678,10 +718,18 @@ void gr_fb_blank(bool blank, int index) {
 
 void gr_rotate(GRRotation rot) {
   rotation = rot;
+  if (!has_touch_rotation_override) {
+    touch_rotation = rot;
+  }
 }
 
 GRRotation gr_get_rotation() {
   return rotation;
+}
+
+void gr_rotate_touch(GRRotation rot) {
+  touch_rotation = rot;
+  has_touch_rotation_override = true;
 }
 
 bool gr_has_multiple_connectors() {

@@ -270,6 +270,38 @@ int TextMenu::Select(int sel) {
   return selection_;
 }
 
+int TextMenu::Scroll(int updown) {
+  return Scroll(updown, max_display_items_);
+}
+
+int TextMenu::Scroll(int updown, size_t max_visible) {
+  const size_t count = ItemsCount();
+  const size_t vis = std::max<size_t>(1, std::min(max_visible, count));
+  if (count <= vis) {
+    return selection_;
+  }
+  if (updown > 0 && menu_start_ + vis < count) {
+    ++menu_start_;
+  } else if (updown < 0 && menu_start_ > 0) {
+    --menu_start_;
+  }
+  // Keep selection visible so Power confirms an on-screen row and redraw does not snap back.
+  if (selection_ < menu_start_) {
+    selection_ = menu_start_;
+  } else if (selection_ >= menu_start_ + vis) {
+    selection_ = menu_start_ + vis - 1;
+  }
+  return selection_;
+}
+
+void TextMenu::SetMenuStart(size_t start) {
+  if (ItemsCount() == 0) {
+    menu_start_ = 0;
+    return;
+  }
+  menu_start_ = std::min(start, ItemsCount() - 1);
+}
+
 int TextMenu::DrawHeader(int x, int y) const {
   int offset = 0;
 
@@ -1254,6 +1286,8 @@ void ScreenRecoveryUI::DrawAlaiMenuScreenLocked(const std::vector<std::string>& 
 
   menu_hit_rects_.clear();
   back_hit_rect_ = HitRect{};
+  alai_row_h_.store(0, std::memory_order_relaxed);
+  alai_vis_count_ = 0;
 
   SetRgb(p.bg);
   gr_clear();
@@ -1394,6 +1428,9 @@ void ScreenRecoveryUI::DrawAlaiMenuScreenLocked(const std::vector<std::string>& 
     } else if (text_menu->selection() >= start_idx + vis_count) {
       start_idx = text_menu->selection() - vis_count + 1;
     }
+    text_menu->SetMenuStart(start_idx);
+    alai_row_h_.store(row_h, std::memory_order_relaxed);
+    alai_vis_count_ = vis_count;
     size_t end_idx = std::min(count, start_idx + vis_count);
 
     const float idx_s = 0.96f * scale;
@@ -1534,24 +1571,22 @@ void ScreenRecoveryUI::DrawAlaiMenuScreenLocked(const std::vector<std::string>& 
   DrawAlaiFooter(px, cw, h, scale, f_left, f_right);
 }
 
-int ScreenRecoveryUI::HandleMenuTapLocked(int x, int y, int selected, bool& activate_out,
+int ScreenRecoveryUI::HandleMenuTapLocked(int x, int y, int /*selected*/, bool& activate_out,
                                           bool& back_out) const {
   activate_out = false;
   back_out = false;
   if (back_hit_rect_.contains(x, y)) {
     back_out = true;
-    return selected;
+    return -1;
   }
   for (const auto& entry : menu_hit_rects_) {
     if (entry.second.contains(x, y)) {
-      int tapped = static_cast<int>(entry.first);
-      if (tapped == selected) {
-        activate_out = true;
-      }
-      return tapped;
+      // Single tap selects and confirms immediately, matching LineageOS and AviumUI.
+      activate_out = true;
+      return static_cast<int>(entry.first);
     }
   }
-  return selected;
+  return -1;
 }
 
 // Redraws everything on the screen. Does not flip pages. Should only be called with updateMutex
@@ -1603,6 +1638,11 @@ void ScreenRecoveryUI::draw_menu_and_text_buffer_locked(
       footer_lines > 0 ? footer_lines * (char_height_ + 4) + footer_pad_y * 2 : 0;
   const int footer_top = height - margin_height_ - footer_h;
 
+  menu_hit_rects_.clear();
+  back_hit_rect_ = HitRect{};
+  alai_row_h_.store(0, std::memory_order_relaxed);
+  alai_vis_count_ = 0;
+
   if (menu_) {
     // Header zone: title lines centered cleanly.
     for (size_t i = 0; i < title_lines_.size(); i++) {
@@ -1628,7 +1668,33 @@ void ScreenRecoveryUI::draw_menu_and_text_buffer_locked(
     y += menu_->DrawHeader(content_x, y);
 
     // Menu items with roomy pill styling spanning the content width.
+    const int items_top_y = y;
     y += menu_->DrawItems(content_x, y, width, IsLongPress());
+    if (menu_->IsTextMenu()) {
+      const TextMenu* text_menu = static_cast<const TextMenu*>(menu_.get());
+      if (!text_menu->scrollable()) {
+        int ry = items_top_y + 14 + 4;
+        const int rh = char_height_ + 4;
+        for (size_t i = text_menu->MenuStart(); i < text_menu->MenuEnd(); ++i) {
+          menu_hit_rects_.emplace_back(i, HitRect{ 0, ry - 2, width, ry - 2 + rh });
+          ry += rh;
+        }
+        alai_row_h_.store(rh, std::memory_order_relaxed);
+      } else {
+        const int row_pad_y = std::max(8, char_height_ / 2);
+        const int row_height = char_height_ + row_pad_y * 2;
+        const int row_gap = std::max(4, char_height_ / 6);
+        int ry = items_top_y + row_gap * 2;
+        for (size_t i = text_menu->MenuStart(); i < text_menu->MenuEnd(); ++i) {
+          menu_hit_rects_.emplace_back(i, HitRect{ pad_x, ry, width - pad_x, ry + row_height });
+          ry += row_height + row_gap;
+        }
+        alai_row_h_.store(row_height + row_gap, std::memory_order_relaxed);
+      }
+      if (text_menu->MenuEnd() > text_menu->MenuStart()) {
+        alai_vis_count_ = text_menu->MenuEnd() - text_menu->MenuStart();
+      }
+    }
   }
 
   // Bottom console zone for recovery log output (above the footer bar).
@@ -2141,6 +2207,11 @@ std::unique_ptr<Menu> ScreenRecoveryUI::CreateMenu(const std::vector<std::string
 
 int ScreenRecoveryUI::SelectMenu(int sel) {
   std::lock_guard<std::mutex> lg(updateMutex);
+  menu_hit_rects_.clear();
+  back_hit_rect_ = HitRect{};
+  alai_row_h_.store(0, std::memory_order_relaxed);
+  alai_vis_count_ = 0;
+
   if (menu_) {
     int old_sel = menu_->selection();
     sel = menu_->Select(sel);
@@ -2148,6 +2219,24 @@ int ScreenRecoveryUI::SelectMenu(int sel) {
     if (sel != old_sel) {
       update_screen_locked();
     }
+  }
+  return sel;
+}
+
+int ScreenRecoveryUI::MenuItemHeight() const {
+  int alai_h = alai_row_h_.load(std::memory_order_relaxed);
+  if (alai_h > 0) {
+    return alai_h;
+  }
+  return char_height_ + 2 * std::max(8, char_height_ / 2);
+}
+
+int ScreenRecoveryUI::ScrollMenu(int updown) {
+  std::lock_guard<std::mutex> lg(updateMutex);
+  int sel = Device::kNoAction;
+  if (menu_) {
+    sel = alai_vis_count_ > 0 ? menu_->Scroll(updown, alai_vis_count_) : menu_->Scroll(updown);
+    update_screen_locked();
   }
   return sel;
 }
@@ -2165,7 +2254,7 @@ size_t ScreenRecoveryUI::ShowMenu(std::unique_ptr<Menu>&& menu, bool menu_only,
 
   // Starts and displays the menu
   menu_ = std::move(menu);
-  SetDirectTapEnabled(!IsWearable() && HasAlaiFonts());
+  SetDirectTapEnabled(!IsWearable());
   Redraw();
 
   int selected = menu_->selection();
@@ -2183,17 +2272,16 @@ size_t ScreenRecoveryUI::ShowMenu(std::unique_ptr<Menu>&& menu, bool menu_only,
       if (ConsumePendingTap(&tx, &ty)) {
         bool activate = false;
         bool back = false;
-        int tapped_sel = selected;
+        int tapped_sel = -1;
         {
           std::lock_guard<std::mutex> lg(updateMutex);
           tapped_sel = HandleMenuTapLocked(tx, ty, selected, activate, back);
         }
         if (back) {
           back_requested = true;
-        } else if (activate) {
-          chosen_item = tapped_sel;
-        } else if (tapped_sel != selected) {
+        } else if (activate && tapped_sel >= 0) {
           selected = SelectMenu(tapped_sel);
+          chosen_item = tapped_sel;
         }
       }
       continue;
@@ -2205,6 +2293,8 @@ size_t ScreenRecoveryUI::ShowMenu(std::unique_ptr<Menu>&& menu, bool menu_only,
         LOG(INFO) << "Timed out waiting for key input; rebooting.";
         SetDirectTapEnabled(false);
         menu_.reset();
+        alai_row_h_.store(0, std::memory_order_relaxed);
+        alai_vis_count_ = 0;
         Redraw();
         return static_cast<size_t>(KeyError::TIMED_OUT);
       }
@@ -2224,6 +2314,16 @@ size_t ScreenRecoveryUI::ShowMenu(std::unique_ptr<Menu>&& menu, bool menu_only,
         case Device::kHighlightDown:
           selected = SelectMenu(++selected);
           break;
+        case Device::kScrollUp: {
+          int next = ScrollMenu(-1);
+          if (next >= 0) selected = next;
+          break;
+        }
+        case Device::kScrollDown: {
+          int next = ScrollMenu(1);
+          if (next >= 0) selected = next;
+          break;
+        }
         case Device::kInvokeItem:
           chosen_item = selected;
           break;
@@ -2243,6 +2343,8 @@ size_t ScreenRecoveryUI::ShowMenu(std::unique_ptr<Menu>&& menu, bool menu_only,
 
   SetDirectTapEnabled(false);
   menu_.reset();
+  alai_row_h_.store(0, std::memory_order_relaxed);
+  alai_vis_count_ = 0;
   Redraw();
 
   if (back_requested) {

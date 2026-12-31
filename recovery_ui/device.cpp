@@ -101,6 +101,12 @@ int Device::HandleMenuKey(int key, bool visible) {
     case KEY_VOLUMEUP:
       return kHighlightUp;
 
+    case KEY_SCROLLUP:
+      return kScrollUp;
+
+    case KEY_SCROLLDOWN:
+      return kScrollDown;
+
     case KEY_ENTER:
     case KEY_POWER:
       return kInvokeItem;

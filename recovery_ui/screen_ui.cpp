@@ -1607,6 +1607,14 @@ void ScreenRecoveryUI::draw_screen_locked() {
     return;
   }
 
+  // Sideload and menu installs run with the log showing (show_text == true, menu_ == nullptr),
+  // where stock draws no logo or progress bar. Route non-file-viewer log screens to the Alai
+  // progress screen so live install progress remains visible.
+  if (!IsWearable() && HasAlaiFonts() && menu_ == nullptr && text_ != file_viewer_text_) {
+    DrawAlaiProgressScreenLocked();
+    return;
+  }
+
   const AlaiPalette& p = Palette();
   SetRgb(p.bg);
   gr_clear();
@@ -1760,8 +1768,12 @@ void ScreenRecoveryUI::ProgressThreadLoop() {
       std::lock_guard<std::mutex> lg(updateMutex);
 
       // update the installation animation, if active
-      // skip this if we have a text overlay (too expensive to update)
-      if ((current_icon_ == INSTALLING_UPDATE || current_icon_ == ERASING) && !show_text) {
+      // skip this if we have a text overlay (too expensive to update), except on the Alai
+      // log-backed progress screen where only the flat bar segment moves.
+      const bool alai_log_progress =
+          !IsWearable() && HasAlaiFonts() && menu_ == nullptr && text_ != file_viewer_text_;
+      if ((current_icon_ == INSTALLING_UPDATE || current_icon_ == ERASING) &&
+          (!show_text || alai_log_progress)) {
         if (!IsWearable() && HasAlaiFonts()) {
           if (progressBarType == INDETERMINATE) {
             indeterminate_phase_ += interval * 1.15;
@@ -2030,10 +2042,13 @@ void ScreenRecoveryUI::SetProgress(float fraction) {
   if (fraction < 0.0) fraction = 0.0;
   if (fraction > 1.0) fraction = 1.0;
   if (progressBarType == DETERMINATE && fraction > progress) {
-    // Skip updates that aren't visibly different.
-    int width = gr_get_width(progress_bar_empty_.get());
-    float scale = width * progressScopeSize;
-    if ((int)(progress * scale) != (int)(fraction * scale)) {
+    // Skip updates that aren't visibly different on the bar or percentage readout.
+    int width = progress_bar_empty_ ? gr_get_width(progress_bar_empty_.get()) : ScreenWidth();
+    float scale = std::max(width, 100) * progressScopeSize;
+    int old_pct = static_cast<int>(std::lround(progress * progressScopeSize * 100.0f));
+    int new_pct = static_cast<int>(std::lround(fraction * progressScopeSize * 100.0f));
+    if (static_cast<int>(progress * scale) != static_cast<int>(fraction * scale) ||
+        old_pct != new_pct) {
       progress = fraction;
       update_progress_locked();
     }

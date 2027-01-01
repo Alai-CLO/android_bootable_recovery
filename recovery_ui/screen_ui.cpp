@@ -1117,6 +1117,11 @@ void ScreenRecoveryUI::DrawAlaiProgressScreenLocked() {
                                           static_cast<float>(h) / 2400.0f),
                                  0.48f, 1.35f);
 
+  menu_hit_rects_.clear();
+  back_hit_rect_ = HitRect{};
+  alai_row_h_.store(0, std::memory_order_relaxed);
+  alai_vis_count_ = 0;
+
   SetRgb(p.bg);
   gr_clear();
 
@@ -1126,18 +1131,60 @@ void ScreenRecoveryUI::DrawAlaiProgressScreenLocked() {
 
   int y = rule_y + std::max(28, static_cast<int>(64.0f * scale));
 
+  const bool is_det = (progressBarType == DETERMINATE);
+  const bool is_indet = (progressBarType == INDETERMINATE);
+  const float frac = is_det
+                         ? std::clamp(progressScopeStart + progress * progressScopeSize, 0.0f, 1.0f)
+                         : 0.0f;
+  const int pct_int = static_cast<int>(std::lround(frac * 100.0f));
+  const bool is_error = (current_icon_ == ERROR);
+  const bool is_complete =
+      (current_icon_ == INSTALLING_UPDATE && is_det && pct_int >= 100 &&
+       (max_stage <= 0 || stage >= max_stage));
+
   std::string eyebrow = "ALAI CLO RECOVERY";
   std::string heading = "Ready";
+  std::string phase_label;
   std::string status_label = "idle";
   int dot = 1;
   switch (current_icon_) {
     case INSTALLING_UPDATE:
-      eyebrow = (max_stage > 0 && stage >= 0)
-                    ? android::base::StringPrintf("OTA UPDATE  /  STAGE %d OF %d", stage, max_stage)
-                    : "OTA UPDATE  /  SIDELOAD";
-      heading = "Installing update";
-      status_label = "writing payload";
-      dot = 1;
+      if (is_complete) {
+        eyebrow = "OTA UPDATE  /  COMPLETE";
+        heading = "Update installed";
+        phase_label = (max_stage == 2) ? "2/2 - finalized" : "finalized";
+        status_label = "complete";
+        dot = 2;
+      } else if (max_stage == 2 && stage == 1) {
+        eyebrow = "OTA UPDATE  /  STEP 1 OF 2";
+        heading = "Installing update";
+        phase_label = "1/2 - writing payload";
+        status_label = "transferring partitions";
+        dot = 1;
+      } else if (max_stage == 2 && stage == 2) {
+        eyebrow = "OTA UPDATE  /  STEP 2 OF 2";
+        heading = "Finalizing update";
+        phase_label = "2/2 - post-install & verify";
+        status_label = "updating boot metadata";
+        dot = 1;
+      } else if (max_stage > 0 && stage >= 0) {
+        eyebrow = android::base::StringPrintf("OTA UPDATE  /  STAGE %d OF %d", stage, max_stage);
+        heading = "Installing update";
+        phase_label = android::base::StringPrintf("%d/%d - applying update", stage, max_stage);
+        status_label = "writing payload";
+        dot = 1;
+      } else if (is_indet) {
+        eyebrow = "OTA UPDATE  /  PREPARING";
+        heading = "Reading update package";
+        phase_label = "starting updater";
+        status_label = "reading payload headers";
+        dot = 1;
+      } else {
+        eyebrow = "OTA UPDATE  /  SIDELOAD";
+        heading = "Installing update";
+        status_label = "writing payload";
+        dot = 1;
+      }
       break;
     case ERASING:
       eyebrow = "STORAGE MAINTENANCE";
@@ -1147,7 +1194,10 @@ void ScreenRecoveryUI::DrawAlaiProgressScreenLocked() {
       break;
     case ERROR:
       eyebrow = "OPERATION FAILED";
-      heading = "Error";
+      heading = is_det ? "Installation aborted" : "Error";
+      if (max_stage > 0 && stage > 0) {
+        phase_label = android::base::StringPrintf("%d/%d - stopped", stage, max_stage);
+      }
       status_label = "aborted";
       dot = 4;
       break;
@@ -1164,9 +1214,9 @@ void ScreenRecoveryUI::DrawAlaiProgressScreenLocked() {
   DrawAlaiEyebrow(px, y, scale, eyebrow, dot, true);
   y += std::max(56, static_cast<int>(128.0f * scale));
 
-  if (progressBarType == DETERMINATE && alai_font_pct_tex_) {
-    float frac = std::clamp(progressScopeStart + progress * progressScopeSize, 0.0f, 1.0f);
-    int pct_int = static_cast<int>(std::lround(frac * 100.0f));
+  const bool show_pct_hero = is_det && (alai_font_pct_tex_ != nullptr);
+  const bool show_indet_preparing = is_indet && (current_icon_ == INSTALLING_UPDATE);
+  if (show_pct_hero) {
     std::string num = std::to_string(pct_int);
     float ps = scale * 0.98f;
     float p_track = -8.0f * ps;
@@ -1179,8 +1229,9 @@ void ScreenRecoveryUI::DrawAlaiProgressScreenLocked() {
     y += static_cast<int>(k_alai_font_pct.line_height * ps * 0.94f);
   } else {
     float ds = scale * 0.96f;
+    const std::string hero_text = show_indet_preparing ? "Preparing" : heading;
     SetRgb(dot == 4 ? p.danger : p.ink);
-    DrawAlaiText(k_alai_font_display, alai_font_display_tex_.get(), px, y, heading, ds,
+    DrawAlaiText(k_alai_font_display, alai_font_display_tex_.get(), px, y, hero_text, ds,
                  -3.6f * ds);
     y += static_cast<int>(k_alai_font_display.line_height * ds * 1.18f);
   }
@@ -1188,13 +1239,13 @@ void ScreenRecoveryUI::DrawAlaiProgressScreenLocked() {
   // Flat razor-crisp progress rule (no glow, no gradient).
   if (progressBarType != EMPTY) {
     int bar_h = std::max(4, static_cast<int>(8.0f * scale));
+    const uint8_t* fill_col = is_error ? p.danger : (is_complete ? p.ok : p.ink);
     SetRgb(p.track);
     gr_fill(px, y, px + cw, y + bar_h);
-    if (progressBarType == DETERMINATE) {
-      float frac = std::clamp(progressScopeStart + progress * progressScopeSize, 0.0f, 1.0f);
+    if (is_det) {
       int fw = static_cast<int>(std::lround(cw * frac));
       if (fw > 0) {
-        SetRgb(p.ink);
+        SetRgb(fill_col);
         gr_fill(px, y, px + fw, y + bar_h);
       }
     } else {
@@ -1206,17 +1257,79 @@ void ScreenRecoveryUI::DrawAlaiProgressScreenLocked() {
       SetRgb(p.ink);
       gr_fill(sx, y, sx + seg_w, y + bar_h);
     }
-    y += bar_h + std::max(22, static_cast<int>(44.0f * scale));
+    y += bar_h + std::max(14, static_cast<int>(26.0f * scale));
+
+    // Flat Swiss step hairline rail for multi-stage installs (e.g. Step 1/2 & Step 2/2).
+    if (max_stage >= 2 && max_stage <= 4 && stage >= 1 && stage <= max_stage) {
+      const int gap = std::max(12, static_cast<int>(24.0f * scale));
+      const int seg_w = std::max(60, (cw - gap * (max_stage - 1)) / max_stage);
+      const int rail_h = std::max(2, static_cast<int>(3.0f * scale));
+      const float rail_s = 0.80f * scale;
+      const float rail_track = 1.6f * scale;
+      const int label_y = y + rail_h + std::max(8, static_cast<int>(14.0f * scale));
+      for (int i = 1; i <= max_stage; ++i) {
+        const int sx = px + (i - 1) * (seg_w + gap);
+        const bool seg_done = is_complete || (i < stage);
+        const bool seg_err = is_error && (i == stage);
+        const bool seg_active = !is_error && !is_complete && (i == stage);
+        const uint8_t* seg_col = seg_done
+                                     ? p.ok
+                                     : (seg_err ? p.danger : (seg_active ? p.ink : p.rule));
+        const uint8_t* txt_col = seg_done
+                                     ? p.ok
+                                     : (seg_err ? p.danger : (seg_active ? p.ink : p.ink_ter));
+        SetRgb(seg_col);
+        gr_fill(sx, y, sx + seg_w, y + rail_h);
+
+        std::string seg_name;
+        if (max_stage == 2) {
+          seg_name = (i == 1) ? "01 TRANSFER" : "02 FINALIZE";
+        } else {
+          seg_name = android::base::StringPrintf("%02d STEP", i);
+        }
+        std::string seg_state;
+        if (seg_done) {
+          seg_state = "DONE";
+        } else if (seg_err) {
+          seg_state = "STOPPED";
+        } else if (is_error && i > stage) {
+          seg_state = "SKIPPED";
+        } else if (seg_active && is_det) {
+          seg_state = android::base::StringPrintf("%d%%", pct_int);
+        } else if (seg_active) {
+          seg_state = "ACTIVE";
+        } else {
+          seg_state = "PENDING";
+        }
+
+        const int st_w = MeasureAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), seg_state,
+                                         rail_s, rail_track);
+        const int name_max_w = std::max(24, seg_w - st_w - std::max(8, static_cast<int>(12.0f * scale)));
+        SetRgb(txt_col);
+        DrawAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), sx, label_y,
+                     FitAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), seg_name, rail_s,
+                                 name_max_w, rail_track),
+                     rail_s, rail_track);
+        if (st_w < seg_w - 20) {
+          DrawAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), sx + seg_w - st_w, label_y,
+                       seg_state, rail_s, rail_track);
+        }
+      }
+      y = label_y + static_cast<int>(k_alai_font_mono.line_height * rail_s) +
+          std::max(16, static_cast<int>(30.0f * scale));
+    } else {
+      y += std::max(8, static_cast<int>(18.0f * scale));
+    }
   }
 
-  if (progressBarType == DETERMINATE && alai_font_pct_tex_) {
+  if (show_pct_hero || show_indet_preparing) {
     float ls = scale * 0.95f;
-    SetRgb(p.ink);
+    SetRgb(is_error ? p.danger : p.ink);
     DrawAlaiText(k_alai_font_label_b, alai_font_label_b_tex_.get(), px, y, heading, ls,
                  -0.8f * ls);
     y += static_cast<int>(k_alai_font_label_b.line_height * ls) +
          std::max(14, static_cast<int>(22.0f * scale));
-    SetRgb(p.rule);
+    SetRgb(is_error ? p.danger : p.rule);
     gr_fill(px, y, px + cw, y + std::max(1, static_cast<int>(2.0f * scale)));
     y += std::max(16, static_cast<int>(28.0f * scale));
   }
@@ -1229,9 +1342,14 @@ void ScreenRecoveryUI::DrawAlaiProgressScreenLocked() {
     std::string slot = android::base::GetProperty("ro.boot.slot_suffix", "");
     if (android::base::StartsWith(slot, "_")) slot.erase(0, 1);
     if (!slot.empty()) {
-      std::string next_slot = (slot == "a") ? "b (inactive)" : "a (inactive)";
-      ledger.emplace_back("TARGET", "slot " + next_slot);
+      std::string next_slot = (slot == "a") ? "b" : "a";
+      std::string suffix = is_complete ? " (next boot)"
+                                       : (is_error ? " (unchanged)" : " (inactive)");
+      ledger.emplace_back("TARGET", "slot " + next_slot + suffix);
     }
+  }
+  if (!phase_label.empty()) {
+    ledger.emplace_back("PHASE", phase_label);
   }
   ledger.emplace_back("STATUS", status_label);
   y = DrawAlaiLedger(px, y, cw, scale, ledger);
@@ -1259,9 +1377,24 @@ void ScreenRecoveryUI::DrawAlaiProgressScreenLocked() {
     }
     std::reverse(visible.begin(), visible.end());
     int ly = ly_min;
-    for (const auto& line : visible) {
+    for (size_t idx = 0; idx < visible.size(); ++idx) {
       if (ly + log_step > log_bottom) break;
-      SetRgb(p.ink_sec);
+      const std::string& line = visible[idx];
+      const bool line_err = (line.find("Error") != std::string::npos ||
+                             line.find("error:") != std::string::npos ||
+                             line.find("aborted") != std::string::npos ||
+                             line.find("Aborted") != std::string::npos ||
+                             line.find("failed") != std::string::npos);
+      const bool line_ok = (line.find("status 0") != std::string::npos);
+      if (line_err) {
+        SetRgb(p.danger);
+      } else if (line_ok) {
+        SetRgb(p.ok);
+      } else if (idx + 1 == visible.size()) {
+        SetRgb(p.ink);
+      } else {
+        SetRgb(p.ink_sec);
+      }
       DrawAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), px, ly,
                    FitAlaiText(k_alai_font_mono, alai_font_mono_tex_.get(), line, log_s, cw),
                    log_s);
@@ -1269,8 +1402,11 @@ void ScreenRecoveryUI::DrawAlaiProgressScreenLocked() {
     }
   }
 
-  std::string f_left = (current_icon_ == NO_COMMAND) ? "HOLD PWR + VOL UP" : "OPERATION ACTIVE";
-  std::string f_right = (current_icon_ == ERROR) ? "PRESS PWR" : "DO NOT POWER OFF";
+  std::string f_left = (current_icon_ == NO_COMMAND)
+                           ? "HOLD PWR + VOL UP"
+                           : (is_error ? "CHECK LOGS"
+                                       : (is_complete ? "INSTALL COMPLETE" : "OPERATION ACTIVE"));
+  std::string f_right = (is_error || is_complete) ? "PRESS PWR" : "DO NOT POWER OFF";
   DrawAlaiFooter(px, cw, h, scale, f_left, f_right);
 }
 

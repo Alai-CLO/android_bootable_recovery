@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <filesystem>
 #include <functional>
@@ -71,9 +72,9 @@ static constexpr int kRecoveryApiVersion = 3;
 // into target_files.zip. Assert the version defined in code and in Android.mk are consistent.
 static_assert(kRecoveryApiVersion == RECOVERY_API_VERSION, "Mismatching recovery API versions.");
 
-// Default allocation of progress bar segments to operations
-static constexpr int VERIFICATION_PROGRESS_TIME = 60;
-static constexpr float VERIFICATION_PROGRESS_FRACTION = 0.25;
+// Default allocation of progress bar segments to operations. Verification is currently disabled
+// below, so reserve 0.0 until verify_package() is re-enabled.
+static constexpr float VERIFICATION_PROGRESS_FRACTION = 0.0;
 // The charater used to separate dynamic fingerprints. e.x. sargo|aosp-sargo
 static const char* FINGERPRING_SEPARATOR = "|";
 static constexpr auto&& RELEASE_KEYS_TAG = "release-keys";
@@ -535,6 +536,8 @@ static InstallResult TryUpdateBinary(Package* package, bool* wipe_cache,
 
   *wipe_cache = false;
   bool retry_update = false;
+  int current_stage = 0;
+  int current_total_stage = 0;
 
   char buffer[1024];
   FILE* from_child = android::base::Fdopen(std::move(pipe_read), "r");
@@ -553,6 +556,15 @@ static InstallResult TryUpdateBinary(Package* package, bool* wipe_cache,
       int seconds;
       if (tokens.size() == 2 && android::base::ParseDouble(tokens[0].c_str(), &fraction) &&
           android::base::ParseInt(tokens[1], &seconds)) {
+        // update_engine_sideload splits A/B OTA progress 50/50 between Step 1/2 and Step 2/2,
+        // even though Step 2/2 finishes in about a second. Remap to 99% / 1% for accurate display.
+        if (package_is_ab && current_total_stage == 2 && std::fabs(fraction - 0.5) < 1e-3) {
+          if (current_stage == 1) {
+            fraction = 0.99;
+          } else if (current_stage == 2) {
+            fraction = 0.01;
+          }
+        }
         ui->ShowProgress(fraction * (1 - VERIFICATION_PROGRESS_FRACTION), seconds);
       } else {
         LOG(ERROR) << "invalid \"progress\" parameters: " << line;
@@ -568,6 +580,19 @@ static InstallResult TryUpdateBinary(Package* package, bool* wipe_cache,
     } else if (command == "ui_print") {
       // Keep all spaces
       args = line.substr(space + 1);
+      std::string trimmed = android::base::Trim(args);
+      if (android::base::StartsWith(trimmed, "Step ")) {
+        std::vector<std::string> parts = android::base::Split(trimmed.substr(5), "/");
+        int cur_stage = 0;
+        int total_stage = 0;
+        if (parts.size() == 2 && android::base::ParseInt(parts[0], &cur_stage) &&
+            android::base::ParseInt(parts[1], &total_stage) && cur_stage > 0 &&
+            total_stage > 0 && cur_stage <= total_stage) {
+          current_stage = cur_stage;
+          current_total_stage = total_stage;
+          ui->SetStage(cur_stage, total_stage);
+        }
+      }
       ui->PrintOnScreenOnly("%s", args.c_str());
       fflush(stdout);
     } else if (command == "wipe_cache") {
@@ -627,9 +652,9 @@ static InstallResult VerifyAndInstallPackage(Package* package, bool* wipe_cache,
                                              int* max_temperature, Device* device) {
   auto ui = device->GetUI();
   ui->SetBackground(RecoveryUI::INSTALLING_UPDATE);
-  // Give verification half the progress bar...
-  ui->SetProgressType(RecoveryUI::DETERMINATE);
-  ui->ShowProgress(VERIFICATION_PROGRESS_FRACTION, VERIFICATION_PROGRESS_TIME);
+  // Verification is currently disabled; keep the bar indeterminate until the updater reports
+  // segments so Step 1/2 starts cleanly at 0%.
+  ui->SetProgressType(RecoveryUI::INDETERMINATE);
 
   /*
   if (!verify_package(package, ui)) {

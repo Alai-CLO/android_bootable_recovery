@@ -820,6 +820,7 @@ static Device::BuiltinAction PromptAndWait(Device* device, InstallResult status)
 
         bool adb = true;
         Device::BuiltinAction reboot_action{};
+        ui->SetStage(-1, -1);
         if (chosen_action == Device::ENTER_RESCUE) {
           // Switch to graphics screen.
           ui->SetInstallPackageLabel("Rescue session");

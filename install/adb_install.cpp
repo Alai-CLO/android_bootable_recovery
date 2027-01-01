@@ -211,8 +211,9 @@ static void ListenAndExecuteMinadbdCommands(
   // Set the timeout to be 300s when waiting for minadbd commands.
   constexpr int TIMEOUT_MILLIS = 300 * 1000;
   while (true) {
-    // Reset the progress bar and the background image before each command.
+    // Reset the progress bar, stage indicator, and background image before each command.
     ui->SetProgressType(RecoveryUI::EMPTY);
+    ui->SetStage(-1, -1);
     ui->SetBackground(RecoveryUI::NO_COMMAND);
 
     // Poll for the status change of the socket_fd, and handle the message if the fd is ready to
@@ -325,9 +326,33 @@ static void CreateMinadbdServiceAndExecuteCommands(
   if (ui->IsTextVisible()) {
     std::vector<std::string> headers{ rescue_mode ? "Rescue mode" : "ADB Sideload" };
     std::vector<std::string> entries{ "Cancel" };
+    AlaiScreenMeta meta;
+    meta.eyebrow = rescue_mode ? "RESCUE MODE  /  USB READY" : "ADB SIDELOAD  /  USB READY";
+    meta.headline = rescue_mode ? "Rescue" : "Sideload";
+    meta.subcopy = rescue_mode ? "Waiting for rescue commands" : "Waiting for package";
+    meta.status_dot = 3;
+    meta.show_mark = true;
+    meta.ledger = {
+      { "PACKAGE", rescue_mode ? "Rescue session" : "ADB sideload package" },
+    };
+    if (android::base::GetBoolProperty("ro.build.ab_update", false)) {
+      std::string slot = android::base::GetProperty("ro.boot.slot_suffix", "");
+      if (android::base::StartsWith(slot, "_")) slot.erase(0, 1);
+      if (!slot.empty()) {
+        std::string next_slot = (slot == "a") ? "b (inactive)" : "a (inactive)";
+        meta.ledger.emplace_back("TARGET", "slot " + next_slot);
+      }
+    }
+    if (!rescue_mode) {
+      meta.ledger.emplace_back("COMMAND", "adb sideload <file.zip>");
+    }
+    meta.ledger.emplace_back("STATUS", "waiting for host");
+    meta.row_meta = { { "01", "ENTER", false } };
+    ui->SetAlaiScreenMeta(meta);
     size_t chosen_item = ui->ShowMenu(
         headers, entries, 0, true,
         std::bind(&Device::HandleMenuKey, device, std::placeholders::_1, std::placeholders::_2));
+    ui->ClearAlaiScreenMeta();
 
     if (chosen_item != Device::kDoSideload) {
       // Kill minadbd if 'cancel' was selected, to abort sideload.
